@@ -56,11 +56,13 @@ def _atomic_write(path: Path, data: dict) -> None:
         os.write(fd, content)
         os.fsync(fd)
         os.close(fd)
+        fd = -1  # prevent double-close if rename fails below
         os.rename(tmp_path, path)
     except BaseException:
         # Clean up on any failure (including KeyboardInterrupt)
         try:
-            os.close(fd)
+            if fd >= 0:
+                os.close(fd)
         except OSError:
             pass
         try:
