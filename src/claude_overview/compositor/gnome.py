@@ -132,7 +132,14 @@ class GnomeCompositor(CompositorAdapter):
                 connector = assigned[0][0] if assigned else "unknown"
 
                 # Derive logical dimensions from physical mode + scale.
-                phys = connector_modes.get(connector, (1920, 1080))
+                phys = connector_modes.get(connector)
+                if phys is None:
+                    phys = (1920, 1080)
+                    log.warning(
+                        "No physical mode found for connector %r; "
+                        "falling back to %dx%d -- window placement may be incorrect",
+                        connector, phys[0], phys[1],
+                    )
                 logical_w = phys[0] / scale
                 logical_h = phys[1] / scale
 
