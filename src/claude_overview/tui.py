@@ -102,8 +102,13 @@ class OverviewApp(App):
             self.action_refresh_table()
             self._run_startup_checks()
 
+    @work(thread=True)
     def _run_startup_checks(self) -> None:
-        """Check for missing dependencies and warn in the status bar."""
+        """Check for missing dependencies and warn in the status bar.
+
+        Runs in a worker thread to avoid blocking the UI on startup --
+        the gnome-extensions subprocess alone can take up to 3 seconds.
+        """
         warnings: list[str] = []
 
         if not shutil.which("claude"):
@@ -111,7 +116,7 @@ class OverviewApp(App):
         if not shutil.which("ptyxis"):
             warnings.append("ptyxis not in PATH")
 
-        # Check window-calls extension (non-blocking, best-effort).
+        # Check window-calls extension (best-effort).
         try:
             import subprocess
 
@@ -127,7 +132,9 @@ class OverviewApp(App):
             warnings.append("cannot check window-calls extension")
 
         if warnings:
-            self.set_status(f"Warnings: {'; '.join(warnings)}")
+            self.call_from_thread(
+                self.set_status, f"Warnings: {'; '.join(warnings)}"
+            )
 
     def set_status(self, message: str) -> None:
         """Update the single-line status bar at the bottom of the screen."""
@@ -510,7 +517,12 @@ class OverviewApp(App):
 
         win = next((w for w in windows if w["pid"] == ancestor), None)
         if win:
-            compositor.activate(win["id"])
+            try:
+                compositor.activate(win["id"])
+            except Exception as exc:
+                log.warning("Failed to activate window for %s: %s", row_key[:8], exc)
+                self.set_status(f"Focus: failed to activate window for {row_key[:8]}.")
+                return
             self.set_status(f"Focused {row_key[:8]}.")
         else:
             self.set_status(f"Focus: window not found for {row_key[:8]}.")
