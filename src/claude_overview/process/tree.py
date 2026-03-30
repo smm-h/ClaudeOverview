@@ -55,6 +55,10 @@ def is_pid_alive(pid: int) -> bool:
     which raises PermissionError). Returns False only if the process
     does not exist (ESRCH).
     """
+    if pid <= 0:
+        # pid=0 signals the caller's process group (always succeeds),
+        # negative pids signal other process groups. Neither is a real PID.
+        return False
     try:
         os.kill(pid, 0)
         return True
