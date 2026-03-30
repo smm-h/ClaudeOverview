@@ -76,19 +76,10 @@ class OverviewApp(App):
         yield Footer()
 
     def _detect_system_theme(self) -> str:
-        """Return 'textual-light' or 'textual-dark' based on GNOME color-scheme."""
-        import subprocess
+        """Return 'textual-light' or 'textual-dark' based on system preference."""
+        import darkdetect
 
-        try:
-            result = subprocess.run(
-                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-                capture_output=True, text=True, timeout=2,
-            )
-            if "prefer-dark" in result.stdout:
-                return "textual-dark"
-            return "textual-light"
-        except Exception:
-            return "textual-dark"
+        return "textual-dark" if darkdetect.isDark() else "textual-light"
 
     def on_mount(self) -> None:
         """Show welcome screen if needed, then populate and run auto-checks."""
