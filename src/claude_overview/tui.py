@@ -54,6 +54,7 @@ class OverviewApp(App):
         Binding("l", "log", "Log"),
         Binding("a", "adopt", "Adopt"),
         Binding("e", "toggle_ended", "Ended"),
+        Binding("t", "toggle_theme", "Theme"),
         Binding("asterisk", "invert_selection", "Invert"),
         Binding("slash", "search", "Search"),
         Binding("delete", "delete_sessions", "Delete"),
@@ -605,6 +606,13 @@ class OverviewApp(App):
         write_state(state)
         self.set_status(f"Adopted session {session_id[:8]}.")
         self.action_refresh_table()
+
+    def action_toggle_theme(self) -> None:
+        """Switch between light and dark themes."""
+        if self.theme == "textual-light":
+            self.theme = "textual-dark"
+        else:
+            self.theme = "textual-light"
 
     def action_toggle_ended(self) -> None:
         """Toggle visibility of ENDED sessions in the table."""
