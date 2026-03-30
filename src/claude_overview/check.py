@@ -1,4 +1,4 @@
-"""Health diagnostics for ``o check``.
+"""Health diagnostics for ``claude-overview check``.
 
 Runs a series of environment checks and prints results to stdout.
 Each check prints [OK], [WARN], or [FAIL] with a description.
@@ -17,7 +17,7 @@ def _check_sessions_dir() -> tuple[str, str]:
     if sessions_dir.is_dir():
         count = len(list(sessions_dir.glob("*.json")))
         return "OK", f"~/.betterclaude/sessions/ exists ({count} files)"
-    return "WARN", "~/.betterclaude/sessions/ does not exist (run 'o' to create)"
+    return "WARN", "~/.betterclaude/sessions/ does not exist (run 'claude-overview' to create)"
 
 
 def _check_binary(name: str) -> tuple[str, str]:
@@ -120,7 +120,7 @@ def _check_orphaned_pid_files() -> tuple[str, str]:
 
 def run_check() -> None:
     """Run all health checks and print diagnostics."""
-    print("\no health check\n")
+    print("\nclaude-overview health check\n")
 
     checks = [
         _check_sessions_dir(),

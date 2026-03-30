@@ -29,7 +29,7 @@ from claude_overview.widgets.session_table import SessionTable
 class OverviewApp(App):
     """Claude Code Session Manager TUI."""
 
-    TITLE = "o -- Claude Session Overview"
+    TITLE = "claude-overview -- Claude Session Overview"
 
     CSS = """
     Screen {

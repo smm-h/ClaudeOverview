@@ -1,4 +1,4 @@
-"""CLI entry point for the `o` command.
+"""CLI entry point for the `claude-overview` command.
 
 Routes subcommands to their handlers using lazy imports so that
 non-interactive commands (launch, check) never pull in Textual.
@@ -9,13 +9,13 @@ from __future__ import annotations
 
 def _print_help() -> None:
     print(
-        "o -- Claude Code Session Manager\n"
+        "claude-overview -- Claude Code Session Manager\n"
         "\n"
         "Usage:\n"
-        "  o              Interactive TUI (default)\n"
-        "  o launch       Launch a new session (non-interactive)\n"
-        "  o check        Health diagnostics\n"
-        "  o help         Show this help\n"
+        "  claude-overview              Interactive TUI (default)\n"
+        "  claude-overview launch       Launch a new session (non-interactive)\n"
+        "  claude-overview check        Health diagnostics\n"
+        "  claude-overview help         Show this help\n"
         "\n"
         "See the README for keybindings and features."
     )

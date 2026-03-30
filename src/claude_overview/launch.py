@@ -1,4 +1,4 @@
-"""Non-interactive session launcher (``o launch``).
+"""Non-interactive session launcher (``claude-overview launch``).
 
 Parses CLI flags, detects git info, writes the initial session state file,
 launches a ptyxis terminal window, and prints the session UUID to stdout.
@@ -78,7 +78,7 @@ def _detect_git_repo(cwd: Path) -> str | None:
 
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        prog="o launch",
+        prog="claude-overview launch",
         description="Launch a new Claude Code session in a terminal window.",
     )
     p.add_argument("--cwd", required=True, type=Path, help="Working directory for Claude")
@@ -96,7 +96,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--flags", default=None, help="Additional Claude CLI flags (space-separated)")
     p.add_argument("--profile", default=None, help="Claude profile directory")
-    p.add_argument("--launcher", default="o", help="What launched this (default: o)")
+    p.add_argument("--launcher", default="claude-overview", help="What launched this (default: claude-overview)")
     p.add_argument("--launcher-version", default=None, help="Launcher version string")
     p.add_argument(
         "--env",
@@ -120,7 +120,7 @@ def launch_session(
     flags: str | None = None,
     name: str | None = None,
     session_id: str | None = None,
-    launcher: str = "o",
+    launcher: str = "claude-overview",
     launcher_version: str | None = None,
     branch: str | None = None,
     repo: str | None = None,

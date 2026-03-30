@@ -29,7 +29,7 @@ class WelcomeScreen(Screen):
 
     def compose(self) -> ComposeResult:
         yield Static(
-            "Welcome to [bold]o[/bold] -- Claude session overview.\n\n"
+            "Welcome to [bold]claude-overview[/bold] -- Claude session overview.\n\n"
             "This will create:  [bold]~/.betterclaude/sessions/[/bold]\n\n"
             "Proceed? [Y/n]",
             id="welcome-box",

@@ -20,4 +20,4 @@ requires = ["uv_build>=0.9.17,<0.10.0"]
 build-backend = "uv_build"
 
 [project.scripts]
-o = "claude_overview.app:main"
+claude-overview = "claude_overview.app:main"

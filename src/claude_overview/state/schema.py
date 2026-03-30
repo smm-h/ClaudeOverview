@@ -83,7 +83,7 @@ class WindowGeometry:
 class LauncherInfo:
     """Which tool launched this session and how."""
 
-    tool: str = "unknown"  # "o", "super", "unknown"
+    tool: str = "unknown"  # "claude-overview", "super", "unknown"
     version: str | None = None
     command: str | None = None
 
