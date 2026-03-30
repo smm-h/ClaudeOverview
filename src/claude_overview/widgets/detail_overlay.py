@@ -203,10 +203,12 @@ class DetailOverlay(ModalScreen[None]):
                     "(No state file -- unmanaged session)", classes="field-row"
                 )
 
-            # Action buttons
+            # Action buttons -- only show Save for managed sessions that
+            # actually have editable Input/TextArea widgets in the DOM.
             with Horizontal(id="close-btn"):
-                yield Button("Save & Close", variant="primary", id="save-btn")
-                yield Button("Cancel", id="cancel-btn")
+                if state:
+                    yield Button("Save & Close", variant="primary", id="save-btn")
+                yield Button("Close", id="cancel-btn")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "save-btn":
