@@ -71,11 +71,11 @@ class WindowGeometry:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> WindowGeometry:
         return cls(
-            x=data["x"],
-            y=data["y"],
-            width=data["width"],
-            height=data["height"],
-            monitor_connector=data["monitor_connector"],
+            x=data.get("x", 0),
+            y=data.get("y", 0),
+            width=data.get("width", 0),
+            height=data.get("height", 0),
+            monitor_connector=data.get("monitor_connector", ""),
         )
 
 
