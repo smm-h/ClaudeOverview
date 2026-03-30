@@ -1,0 +1,277 @@
+"""Non-interactive session launcher (``o launch``).
+
+Parses CLI flags, detects git info, writes the initial session state file,
+launches a ptyxis terminal window, and prints the session UUID to stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+from claude_overview.state.schema import (
+    ClaudeInfo,
+    ExternalLinks,
+    LauncherInfo,
+    ProjectInfo,
+    SessionState,
+    StoredStatus,
+)
+from claude_overview.state.store import ensure_sessions_dir, write_state
+from claude_overview.terminal.ptyxis import PtyxisAdapter
+
+
+# ---------------------------------------------------------------------------
+# Git helpers
+# ---------------------------------------------------------------------------
+
+
+def _detect_git_branch(cwd: Path) -> str | None:
+    """Return the current git branch name, or None on failure."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "branch", "--show-current"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        branch = result.stdout.strip()
+        return branch if branch else None
+    except Exception:
+        return None
+
+
+def _detect_git_repo(cwd: Path) -> str | None:
+    """Derive a short repo name from the git remote URL.
+
+    Falls back to the basename of *cwd* if git info is unavailable.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        url = result.stdout.strip()
+        if url:
+            # Extract last path segment and strip .git suffix
+            name = url.rstrip("/").rsplit("/", 1)[-1]
+            if name.endswith(".git"):
+                name = name[:-4]
+            return name
+    except Exception:
+        pass
+    # Fallback: use the directory name
+    return cwd.resolve().name
+
+
+# ---------------------------------------------------------------------------
+# Argument parsing
+# ---------------------------------------------------------------------------
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="o launch",
+        description="Launch a new Claude Code session in a terminal window.",
+    )
+    p.add_argument("--cwd", required=True, type=Path, help="Working directory for Claude")
+    p.add_argument("--branch", default=None, help="Git branch (auto-detected if omitted)")
+    p.add_argument("--repo", default=None, help="Repo name (auto-detected if omitted)")
+    p.add_argument("--name", default=None, help="Display name for the session")
+    p.add_argument("--linear", default=None, dest="linear_issue_id", help="Linear issue ID")
+    p.add_argument("--linear-url", default=None, help="Linear issue URL")
+    p.add_argument("--pr-url", default=None, help="PR URL")
+    p.add_argument(
+        "--system-prompt-file",
+        default=None,
+        type=Path,
+        help="Path to a context / system-prompt file",
+    )
+    p.add_argument("--flags", default=None, help="Additional Claude CLI flags (space-separated)")
+    p.add_argument("--profile", default=None, help="Claude profile directory")
+    p.add_argument("--launcher", default="o", help="What launched this (default: o)")
+    p.add_argument("--launcher-version", default=None, help="Launcher version string")
+    p.add_argument(
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VALUE",
+        help="Extra environment variables (repeatable)",
+    )
+    p.add_argument("--session-id", default=None, help="Specific UUID (generated if omitted)")
+    return p
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+
+def launch_session(
+    cwd: Path,
+    profile: str | None = None,
+    flags: str | None = None,
+    name: str | None = None,
+    session_id: str | None = None,
+    launcher: str = "o",
+    launcher_version: str | None = None,
+    branch: str | None = None,
+    repo: str | None = None,
+    linear_issue_id: str | None = None,
+    linear_issue_url: str | None = None,
+    pr_url: str | None = None,
+    system_prompt_file: Path | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> str:
+    """Create and launch a Claude session. Returns the session UUID.
+
+    This is the shared core used by both ``run_launch`` (CLI) and the TUI's
+    new-session modal.  All git detection, state writing, and terminal
+    spawning happens here.
+    """
+    sid = session_id or str(uuid.uuid4())
+
+    # Resolve and validate working directory
+    resolved_cwd = cwd.resolve()
+    if not resolved_cwd.is_dir():
+        raise FileNotFoundError(f"Working directory does not exist: {resolved_cwd}")
+
+    # Git detection (only when caller didn't supply overrides)
+    detected_branch = branch or _detect_git_branch(resolved_cwd)
+    detected_repo = repo or _detect_git_repo(resolved_cwd)
+
+    # Display name falls back to repo/branch or just the short session id
+    display_name = name or (
+        f"{detected_repo}/{detected_branch}"
+        if detected_repo and detected_branch
+        else sid[:8]
+    )
+
+    # Build the claude command
+    claude_cmd: list[str] = ["claude", "--session-id", sid]
+    cli_flags: list[str] = []
+    if flags:
+        cli_flags = flags.split()
+        claude_cmd.extend(cli_flags)
+
+    # Append system prompt file if provided and exists
+    if system_prompt_file:
+        spf = system_prompt_file.resolve()
+        if spf.is_file():
+            claude_cmd.extend(["--append-system-prompt-file", str(spf)])
+
+    # Build extra env dict (inherits current env + overrides)
+    env: dict[str, str] | None = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+
+    # Write initial state file
+    ensure_sessions_dir()
+    now = datetime.now(timezone.utc).isoformat()
+
+    state = SessionState(
+        id=sid,
+        status=StoredStatus.ACTIVE,
+        pid=None,  # filled after launch
+        created_at=now,
+        launcher=LauncherInfo(
+            tool=launcher,
+            version=launcher_version,
+        ),
+        project=ProjectInfo(
+            cwd=str(resolved_cwd),
+            git_branch=detected_branch,
+            git_repo=detected_repo,
+        ),
+        external_links=ExternalLinks(
+            linear_issue_id=linear_issue_id,
+            linear_issue_url=linear_issue_url,
+            pr_url=pr_url,
+        ),
+        claude=ClaudeInfo(
+            profile=profile,
+            cli_flags=cli_flags,
+            name=display_name,
+            system_prompt_file=str(system_prompt_file) if system_prompt_file else None,
+        ),
+    )
+    write_state(state)
+
+    # Launch terminal
+    adapter = PtyxisAdapter()
+    pid = adapter.launch(
+        session_id=sid,
+        name=display_name,
+        cwd=resolved_cwd,
+        claude_command=claude_cmd,
+        env=env,
+    )
+
+    # Update state with the terminal PID
+    state.pid = pid
+    write_state(state)
+
+    return sid
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
+
+
+def run_launch(args: list[str]) -> None:
+    """Launch a new Claude Code session without the TUI (CLI wrapper)."""
+    parser = _build_parser()
+    opts = parser.parse_args(args)
+
+    # Validate cwd early so we can give a nice error message
+    cwd = opts.cwd.resolve()
+    if not cwd.is_dir():
+        print(f"Error: --cwd path does not exist or is not a directory: {cwd}", file=sys.stderr)
+        sys.exit(1)
+
+    # Validate --env pairs before handing off
+    extra_env: dict[str, str] | None = None
+    if opts.env:
+        extra_env = {}
+        for pair in opts.env:
+            if "=" not in pair:
+                print(f"Error: --env value must be KEY=VALUE, got: {pair}", file=sys.stderr)
+                sys.exit(1)
+            key, value = pair.split("=", 1)
+            extra_env[key] = value
+
+    # Warn about missing system prompt file (launch_session silently skips it)
+    if opts.system_prompt_file and not opts.system_prompt_file.resolve().is_file():
+        print(
+            f"Warning: --system-prompt-file does not exist: {opts.system_prompt_file.resolve()}",
+            file=sys.stderr,
+        )
+
+    session_id = launch_session(
+        cwd=opts.cwd,
+        profile=opts.profile,
+        flags=opts.flags,
+        name=opts.name,
+        session_id=opts.session_id,
+        launcher=opts.launcher,
+        launcher_version=opts.launcher_version,
+        branch=opts.branch,
+        repo=opts.repo,
+        linear_issue_id=opts.linear_issue_id,
+        linear_issue_url=opts.linear_url,
+        pr_url=opts.pr_url,
+        system_prompt_file=opts.system_prompt_file,
+        extra_env=extra_env,
+    )
+
+    # Print the session UUID so callers can capture it
+    print(session_id)

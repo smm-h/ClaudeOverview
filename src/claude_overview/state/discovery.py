@@ -1,0 +1,211 @@
+"""Session discovery -- scan Claude PID files and BetterClaude state files.
+
+Merges both sources into a unified list of session row dicts suitable
+for display in the SessionTable widget.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+
+import orjson
+
+from claude_overview.process.tree import is_claude_process, is_pid_alive
+from claude_overview.state.schema import EffectiveStatus, SessionState, StoredStatus
+from claude_overview.state.store import read_all_states
+
+log = logging.getLogger(__name__)
+
+# Status display priority for sorting (lower = higher priority).
+_STATUS_PRIORITY: dict[EffectiveStatus, int] = {
+    EffectiveStatus.RUNNING: 0,
+    EffectiveStatus.UNMANAGED: 1,
+    EffectiveStatus.STALE: 2,
+    EffectiveStatus.PAUSED: 3,
+    EffectiveStatus.ENDED: 4,
+}
+
+
+# ---------------------------------------------------------------------------
+# Claude PID file scanning
+# ---------------------------------------------------------------------------
+
+
+def _scan_claude_pid_files() -> list[dict]:
+    """Scan ~/.claude-*/sessions/*.json (and ~/.claude/) for live Claude processes.
+
+    Each PID file is named <pid>.json and contains:
+        {"pid": int, "sessionId": str, "cwd": str, "startedAt": int}
+
+    Returns a list of dicts with keys: pid, session_id, cwd, started_at,
+    profile_dir. Only includes entries where the PID is alive AND is a
+    claude process.
+    """
+    home = Path.home()
+    results: list[dict] = []
+
+    # Collect all candidate directories: ~/.claude/ plus ~/.claude-*/
+    candidate_dirs: list[Path] = []
+    claude_base = home / ".claude"
+    if claude_base.is_dir():
+        candidate_dirs.append(claude_base)
+    for d in home.glob(".claude-*"):
+        if d.is_dir():
+            candidate_dirs.append(d)
+
+    for profile_dir in candidate_dirs:
+        sessions_dir = profile_dir / "sessions"
+        if not sessions_dir.is_dir():
+            continue
+
+        for pid_file in sessions_dir.glob("*.json"):
+            try:
+                raw = pid_file.read_bytes()
+                data = orjson.loads(raw)
+            except Exception:
+                log.debug("Skipping unreadable PID file: %s", pid_file)
+                continue
+
+            pid = data.get("pid")
+            if not isinstance(pid, int):
+                continue
+
+            # Only include if the PID is alive and is actually a claude process.
+            if not is_pid_alive(pid) or not is_claude_process(pid):
+                continue
+
+            results.append({
+                "pid": pid,
+                "session_id": data.get("sessionId", ""),
+                "cwd": data.get("cwd", ""),
+                "started_at": data.get("startedAt", 0),
+                "profile_dir": str(profile_dir),
+            })
+
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Status derivation
+# ---------------------------------------------------------------------------
+
+
+def _derive_effective_status(state: SessionState) -> EffectiveStatus:
+    """Compute the effective display status from a stored SessionState.
+
+    - ACTIVE + PID alive and is claude -> RUNNING
+    - ACTIVE + PID dead or not claude  -> STALE
+    - PAUSED                           -> PAUSED
+    - ENDED                            -> ENDED
+    """
+    if state.status == StoredStatus.ACTIVE:
+        if (
+            state.pid is not None
+            and is_pid_alive(state.pid)
+            and is_claude_process(state.pid)
+        ):
+            return EffectiveStatus.RUNNING
+        return EffectiveStatus.STALE
+
+    if state.status == StoredStatus.PAUSED:
+        return EffectiveStatus.PAUSED
+
+    # StoredStatus.ENDED (or any unknown value)
+    return EffectiveStatus.ENDED
+
+
+# ---------------------------------------------------------------------------
+# Epoch ms -> ISO 8601 helper
+# ---------------------------------------------------------------------------
+
+
+def _epoch_ms_to_iso(epoch_ms: int) -> str:
+    """Convert epoch milliseconds to an ISO 8601 UTC string."""
+    if epoch_ms <= 0:
+        return ""
+    try:
+        dt = datetime.fromtimestamp(epoch_ms / 1000.0, tz=timezone.utc)
+        return dt.isoformat()
+    except (OSError, ValueError, OverflowError):
+        return ""
+
+
+# ---------------------------------------------------------------------------
+# Main discovery
+# ---------------------------------------------------------------------------
+
+
+def discover_sessions() -> list[dict]:
+    """Discover all sessions from BetterClaude state files and Claude PID files.
+
+    Returns a sorted list of row dicts ready for SessionTable.refresh_data().
+    Each dict has keys: id, status, pid, directory, branch, launcher,
+    created_at, state.
+    """
+    # Step 1: Read all BetterClaude state files.
+    states = read_all_states()
+
+    # Step 2: Derive effective status for each and build row dicts.
+    rows: list[dict] = []
+    managed_session_ids: set[str] = set()
+
+    for state in states:
+        eff_status = _derive_effective_status(state)
+        managed_session_ids.add(state.id)
+        rows.append({
+            "id": state.id,
+            "status": eff_status,
+            "pid": state.pid,
+            "directory": state.project.cwd,
+            "branch": state.project.git_branch,
+            "launcher": state.launcher.tool,
+            "created_at": state.created_at,
+            "state": state,
+        })
+
+    # Step 3: Scan Claude PID files for live processes.
+    pid_entries = _scan_claude_pid_files()
+
+    # Step 4: Find unmanaged sessions (live Claude PIDs not in BetterClaude state).
+    for entry in pid_entries:
+        if entry["session_id"] in managed_session_ids:
+            continue
+        # Also skip entries with empty session_id that might duplicate a managed one
+        # by PID (belt-and-suspenders check).
+        rows.append({
+            "id": entry["session_id"] or f"unmanaged-{entry['pid']}",
+            "status": EffectiveStatus.UNMANAGED,
+            "pid": entry["pid"],
+            "directory": entry["cwd"],
+            "branch": None,
+            "launcher": "unknown",
+            "created_at": _epoch_ms_to_iso(entry["started_at"]),
+            "state": None,
+        })
+
+    # Step 5: Sort by status priority (running first), then by created_at
+    # descending (newer sessions first within the same priority).
+    # ISO 8601 strings are lexicographically sortable, so we invert them
+    # to achieve descending order.
+    rows.sort(
+        key=lambda r: (
+            _STATUS_PRIORITY.get(r["status"], 99),
+            _invert_string(r.get("created_at", "")),
+        ),
+    )
+
+    return rows
+
+
+def _invert_string(s: str) -> str:
+    """Invert a string for reverse lexicographic sorting.
+
+    Maps each printable ASCII character to its complement so that sorting
+    ascending on the inverted string produces descending order on the original.
+    Empty strings get a high sort value (sort last).
+    """
+    if not s:
+        return "\xff"
+    return "".join(chr(126 - ord(c) + 32) if 32 <= ord(c) <= 126 else c for c in s)

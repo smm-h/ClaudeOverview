@@ -1,0 +1,125 @@
+"""JSONL transcript reader -- loads and parses Claude session transcripts."""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import msgspec
+import orjson
+
+log = logging.getLogger(__name__)
+
+
+class MessageSummary(msgspec.Struct):
+    """Partial parse of a JSONL line for list view -- only extracts needed fields."""
+
+    type: str = ""
+    uuid: str = ""
+    timestamp: str | None = None
+    message: dict | None = None  # Partially parsed, contains role/content
+
+
+def resolve_transcript_path(
+    session_id: str, known_path: str | None = None
+) -> Path | None:
+    """Find the JSONL transcript file for a session.
+
+    First checks known_path (from state file). If not found, scans
+    ~/.claude/projects/ and ~/.claude-*/projects/ for <session_id>.jsonl.
+    """
+    if known_path:
+        p = Path(known_path).expanduser()
+        if p.is_file():
+            return p
+
+    # Scan common profile directories for the transcript
+    home = Path.home()
+    for profile_dir in [home / ".claude"] + list(home.glob(".claude-*")):
+        projects_dir = profile_dir / "projects"
+        if not projects_dir.is_dir():
+            continue
+        for project_dir in projects_dir.iterdir():
+            if not project_dir.is_dir():
+                continue
+            candidate = project_dir / f"{session_id}.jsonl"
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+class TranscriptReader:
+    """Reads and parses a JSONL transcript file.
+
+    Phase 8a: simple full-file load for files under MAX_SIMPLE_LOAD.
+    Phase 8b will add a sliding-window reader for larger files.
+    """
+
+    MAX_SIMPLE_LOAD = 10 * 1024 * 1024  # 10MB
+
+    def __init__(self, path: Path):
+        self.path = path
+        self._lines: list[bytes] = []
+        self._summaries: dict[int, MessageSummary] = {}
+        self._full_cache: dict[int, dict] = {}
+        self._loaded = False
+
+    def load(self) -> int:
+        """Load the file. Returns the number of lines (messages)."""
+        size = self.path.stat().st_size
+        if size > self.MAX_SIMPLE_LOAD:
+            log.warning(
+                "Transcript %s is %dMB, exceeding simple-load limit",
+                self.path,
+                size // (1024 * 1024),
+            )
+            # Phase 8b will handle this with a sliding window
+
+        raw = self.path.read_bytes()
+        self._lines = [line for line in raw.split(b"\n") if line.strip()]
+        self._loaded = True
+        self._summaries.clear()
+        self._full_cache.clear()
+        return len(self._lines)
+
+    @property
+    def line_count(self) -> int:
+        return len(self._lines)
+
+    def get_summary(self, index: int) -> MessageSummary | None:
+        """Get a partial parse of line at index. Uses msgspec for speed."""
+        if index in self._summaries:
+            return self._summaries[index]
+        if not (0 <= index < len(self._lines)):
+            return None
+        try:
+            summary = msgspec.json.decode(self._lines[index], type=MessageSummary)
+            self._summaries[index] = summary
+            # Evict old entries if cache grows too large
+            if len(self._summaries) > 2000:
+                keys = sorted(self._summaries.keys(), key=lambda k: abs(k - index))
+                for k in keys[1000:]:
+                    del self._summaries[k]
+            return summary
+        except Exception:
+            return None
+
+    def get_full(self, index: int) -> dict | None:
+        """Get full parse of line at index. Uses orjson for speed."""
+        if index in self._full_cache:
+            return self._full_cache[index]
+        if not (0 <= index < len(self._lines)):
+            return None
+        try:
+            data = orjson.loads(self._lines[index])
+            self._full_cache[index] = data
+            # Keep cache bounded
+            if len(self._full_cache) > 100:
+                keys = sorted(
+                    self._full_cache.keys(), key=lambda k: abs(k - index)
+                )
+                for k in keys[100:]:
+                    del self._full_cache[k]
+            return data
+        except Exception:
+            return None

@@ -1,0 +1,23 @@
+[project]
+name = "claude-overview"
+version = "0.1.0"
+description = "TUI overview for Claude Code sessions"
+readme = "README.md"
+authors = [
+    { name = "mhxv", email = "smm-h@users.noreply.github.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "textual>=0.89",
+    "orjson>=3.9",
+    "msgspec>=0.18",
+    "dasbus>=1.7",
+    "pygobject>=3.56.2",
+]
+
+[build-system]
+requires = ["uv_build>=0.9.17,<0.10.0"]
+build-backend = "uv_build"
+
+[project.scripts]
+o = "claude_overview.app:main"
