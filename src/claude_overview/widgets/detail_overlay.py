@@ -70,7 +70,7 @@ class DetailOverlay(ModalScreen[None]):
             # Title and status
             yield Static(f"Session {self._session_id}", classes="section-header")
             status_str = self._effective_status
-            if self._pid:
+            if self._pid is not None:
                 status_str += f" (PID {self._pid})"
             yield Static(f"Status: {status_str}", classes="field-row")
 
