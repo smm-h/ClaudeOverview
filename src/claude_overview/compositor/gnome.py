@@ -140,8 +140,8 @@ class GnomeCompositor(CompositorAdapter):
                         "falling back to %dx%d -- window placement may be incorrect",
                         connector, phys[0], phys[1],
                     )
-                logical_w = phys[0] / scale
-                logical_h = phys[1] / scale
+                logical_w = round(phys[0] / scale)
+                logical_h = round(phys[1] / scale)
 
                 result_monitors.append({
                     "x": x,
