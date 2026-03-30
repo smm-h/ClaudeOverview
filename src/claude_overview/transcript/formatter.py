@@ -13,11 +13,11 @@ def format_message_line(data: dict) -> Text:
     Tool calls: collapsed to one line like "[Tool: Read] /path/to/file.py"
     Summary/system messages: dim italic
     """
-    msg_type = data.get("type", "")
-    message = data.get("message", {})
+    msg_type = data.get("type") or ""
+    message = data.get("message") or {}
 
     if msg_type == "user":
-        content = message.get("content", "")
+        content = message.get("content") or ""
         if isinstance(content, str):
             preview = content[:120].replace("\n", " ")
         elif isinstance(content, list):
@@ -25,7 +25,7 @@ def format_message_line(data: dict) -> Text:
             parts = []
             for block in content:
                 if isinstance(block, dict) and block.get("type") == "text":
-                    parts.append(block.get("text", ""))
+                    parts.append(block.get("text") or "")
                 elif isinstance(block, str):
                     parts.append(block)
             preview = " ".join(parts)[:120].replace("\n", " ")
@@ -34,7 +34,7 @@ def format_message_line(data: dict) -> Text:
         return Text(f"[user] {preview}", style="cyan")
 
     if msg_type == "assistant":
-        content = message.get("content", [])
+        content = message.get("content") or []
         if isinstance(content, list):
             parts = _extract_assistant_parts(content)
             if not parts:
@@ -44,7 +44,7 @@ def format_message_line(data: dict) -> Text:
         return Text(f"[assistant] {str(content)[:100]}", style="green")
 
     if msg_type == "summary":
-        summary = data.get("summary", "")
+        summary = data.get("summary") or ""
         if isinstance(summary, str):
             preview = summary[:100].replace("\n", " ")
         else:
@@ -61,23 +61,23 @@ def _extract_assistant_parts(content: list) -> list[str]:
     for block in content:
         if not isinstance(block, dict):
             continue
-        btype = block.get("type", "")
+        btype = block.get("type") or ""
         if btype == "text":
-            text = block.get("text", "")[:100].replace("\n", " ")
+            text = (block.get("text") or "")[:100].replace("\n", " ")
             parts.append(text)
         elif btype == "tool_use":
-            name = block.get("name", "?")
-            inp = block.get("input", {})
+            name = block.get("name") or "?"
+            inp = block.get("input") or {}
             # Show tool name + first relevant arg for quick context
             detail = ""
             if "file_path" in inp:
                 detail = f" {inp['file_path']}"
             elif "command" in inp:
-                detail = f" {inp['command'][:60]}"
+                detail = f" {str(inp['command'])[:60]}"
             elif "pattern" in inp:
                 detail = f" {inp['pattern']}"
             elif "query" in inp:
-                detail = f" {inp['query'][:60]}"
+                detail = f" {str(inp['query'])[:60]}"
             parts.append(f"[Tool: {name}]{detail}")
         elif btype == "thinking":
             parts.append("[thinking...]")
@@ -86,13 +86,13 @@ def _extract_assistant_parts(content: list) -> list[str]:
 
 def format_message_expanded(data: dict) -> Text:
     """Format a fully expanded message with all details."""
-    msg_type = data.get("type", "")
-    message = data.get("message", {})
+    msg_type = data.get("type") or ""
+    message = data.get("message") or {}
 
     parts: list[str] = []
 
     # Header line with type and timestamp
-    timestamp = data.get("timestamp", "")
+    timestamp = data.get("timestamp") or ""
     parts.append(f"--- {msg_type} [{timestamp}] ---\n")
 
     if msg_type == "user":
@@ -100,7 +100,7 @@ def format_message_expanded(data: dict) -> Text:
     elif msg_type == "assistant":
         _format_assistant_expanded(message, parts)
     elif msg_type == "summary":
-        parts.append(str(data.get("summary", "")))
+        parts.append(str(data.get("summary") or ""))
         parts.append("\n")
 
     return Text("".join(parts))
@@ -108,13 +108,13 @@ def format_message_expanded(data: dict) -> Text:
 
 def _format_user_expanded(message: dict, parts: list[str]) -> None:
     """Append expanded user message content to parts."""
-    content = message.get("content", "")
+    content = message.get("content") or ""
     if isinstance(content, str):
         parts.append(content)
     elif isinstance(content, list):
         for block in content:
             if isinstance(block, dict) and block.get("type") == "text":
-                parts.append(block.get("text", ""))
+                parts.append(block.get("text") or "")
             elif isinstance(block, str):
                 parts.append(block)
     parts.append("\n")
@@ -122,18 +122,18 @@ def _format_user_expanded(message: dict, parts: list[str]) -> None:
 
 def _format_assistant_expanded(message: dict, parts: list[str]) -> None:
     """Append expanded assistant message content to parts."""
-    content = message.get("content", [])
+    content = message.get("content") or []
     if isinstance(content, list):
         for block in content:
             if not isinstance(block, dict):
                 continue
-            btype = block.get("type", "")
+            btype = block.get("type") or ""
             if btype == "text":
-                parts.append(block.get("text", ""))
+                parts.append(block.get("text") or "")
                 parts.append("\n")
             elif btype == "tool_use":
-                name = block.get("name", "?")
-                inp = block.get("input", {})
+                name = block.get("name") or "?"
+                inp = block.get("input") or {}
                 parts.append(f"\n[Tool: {name}]\n")
                 for k, v in inp.items():
                     val_str = str(v)
@@ -141,12 +141,12 @@ def _format_assistant_expanded(message: dict, parts: list[str]) -> None:
                         val_str = val_str[:200] + "..."
                     parts.append(f"  {k}: {val_str}\n")
             elif btype == "thinking":
-                text = block.get("thinking", "")
+                text = block.get("thinking") or ""
                 parts.append(f"\n[thinking]\n{text[:500]}\n")
 
     # Token usage if available
-    usage = message.get("usage", {})
+    usage = message.get("usage") or {}
     if usage:
-        inp_tok = usage.get("input_tokens", 0)
-        out_tok = usage.get("output_tokens", 0)
+        inp_tok = usage.get("input_tokens") or 0
+        out_tok = usage.get("output_tokens") or 0
         parts.append(f"\nTokens: {inp_tok} in / {out_tok} out\n")
