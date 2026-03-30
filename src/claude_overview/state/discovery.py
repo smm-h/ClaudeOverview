@@ -150,10 +150,13 @@ def discover_sessions() -> list[dict]:
     # Step 2: Derive effective status for each and build row dicts.
     rows: list[dict] = []
     managed_session_ids: set[str] = set()
+    managed_pids: set[int] = set()
 
     for state in states:
         eff_status = _derive_effective_status(state)
         managed_session_ids.add(state.id)
+        if state.pid is not None:
+            managed_pids.add(state.pid)
         rows.append({
             "id": state.id,
             "status": eff_status,
@@ -172,8 +175,11 @@ def discover_sessions() -> list[dict]:
     for entry in pid_entries:
         if entry["session_id"] in managed_session_ids:
             continue
-        # Also skip entries with empty session_id that might duplicate a managed one
-        # by PID (belt-and-suspenders check).
+        # Also skip entries whose PID already belongs to a managed session.
+        # PID files may have empty/mismatched sessionId, so session_id-based
+        # dedup alone is insufficient -- we must also dedup by PID.
+        if entry["pid"] in managed_pids:
+            continue
         rows.append({
             "id": entry["session_id"] or f"unmanaged-{entry['pid']}",
             "status": EffectiveStatus.UNMANAGED,
