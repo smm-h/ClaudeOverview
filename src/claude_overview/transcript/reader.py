@@ -65,8 +65,17 @@ class TranscriptReader:
         self._loaded = False
 
     def load(self) -> int:
-        """Load the file. Returns the number of lines (messages)."""
-        size = self.path.stat().st_size
+        """Load the file. Returns the number of lines (messages).
+
+        Returns 0 if the file has been deleted since the reader was created
+        (TOCTOU race between path resolution and load).
+        """
+        try:
+            size = self.path.stat().st_size
+        except FileNotFoundError:
+            log.warning("Transcript file disappeared: %s", self.path)
+            return 0
+
         if size > self.MAX_SIMPLE_LOAD:
             log.warning(
                 "Transcript %s is %dMB, exceeding simple-load limit",
@@ -75,7 +84,12 @@ class TranscriptReader:
             )
             # Phase 8b will handle this with a sliding window
 
-        raw = self.path.read_bytes()
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            log.warning("Transcript file disappeared: %s", self.path)
+            return 0
+
         self._lines = [line for line in raw.split(b"\n") if line.strip()]
         self._loaded = True
         self._summaries.clear()
@@ -102,6 +116,7 @@ class TranscriptReader:
                     del self._summaries[k]
             return summary
         except Exception:
+            log.debug("Failed to parse summary for line %d", index, exc_info=True)
             return None
 
     def get_full(self, index: int) -> dict | None:
@@ -122,4 +137,5 @@ class TranscriptReader:
                     del self._full_cache[k]
             return data
         except Exception:
+            log.debug("Failed to parse full message for line %d", index, exc_info=True)
             return None
