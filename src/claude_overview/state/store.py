@@ -121,20 +121,3 @@ def delete_state(session_id: str) -> bool:
         return True
     except FileNotFoundError:
         return False
-
-
-def update_state(session_id: str, **updates: object) -> SessionState | None:
-    """Read-modify-write convenience: apply *updates* to an existing state.
-
-    Returns the updated SessionState, or None if the session doesn't exist.
-    """
-    state = read_state(session_id)
-    if state is None:
-        return None
-
-    data = state.to_dict()
-    data.update(updates)
-
-    updated = SessionState.from_dict(data)
-    write_state(updated)
-    return updated
