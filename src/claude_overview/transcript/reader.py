@@ -142,8 +142,9 @@ class TranscriptReader:
         try:
             data = orjson.loads(self._lines[index])
             self._full_cache[index] = data
-            # Keep cache bounded
-            if len(self._full_cache) > 100:
+            # Keep cache bounded (threshold=200, retention=100 to avoid
+            # eviction on every single miss once the cache fills up)
+            if len(self._full_cache) > 200:
                 keys = sorted(
                     self._full_cache.keys(), key=lambda k: abs(k - index)
                 )
