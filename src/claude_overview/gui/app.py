@@ -22,6 +22,7 @@ from claude_overview.gui import actions as gui_actions  # noqa: E402
 from claude_overview.gui.common import relative_age, status_icon  # noqa: E402
 from claude_overview.gui.detail_panel import DetailPanel  # noqa: E402
 from claude_overview.gui.dialogs import show_new_session_dialog  # noqa: E402
+from claude_overview.gui.transcript_panel import TranscriptPanel  # noqa: E402
 from claude_overview.state.discovery import (  # noqa: E402
     _sort_rows,
     discover_managed_sessions,
@@ -136,6 +137,8 @@ class OverviewWindow(Adw.ApplicationWindow):
             icon_name="dialog-information-symbolic",
         )
         self._detail_panel = DetailPanel()
+        self._transcript_panel = TranscriptPanel()
+        self._transcript_panel.set_on_back(self._on_transcript_back)
 
         self._content_toolbar = Adw.ToolbarView()
         self._content_toolbar.add_top_bar(content_header)
@@ -289,8 +292,22 @@ class OverviewWindow(Adw.ApplicationWindow):
                 gui_actions.focus_session, row_dict["id"], pid,
             )
         elif action == "log":
-            # Phase 6: transcript viewer (not yet implemented)
-            self._show_toast("Transcript viewer not yet available.")
+            self._show_transcript(row_dict)
+
+    def _show_transcript(self, row_dict: dict) -> None:
+        """Switch the content pane from detail view to transcript view."""
+        session_id = row_dict["id"]
+        state: SessionState | None = row_dict.get("state")
+        transcript_path = state.claude.transcript_path if state else None
+        self._transcript_panel.load_transcript(session_id, transcript_path)
+        self._content_toolbar.set_content(self._transcript_panel)
+
+    def _on_transcript_back(self) -> None:
+        """Switch back from transcript view to detail view."""
+        self._transcript_panel.clear()
+        row_dict = self._get_selected_row_dict()
+        if row_dict is not None:
+            self._detail_panel.show_session(row_dict)
             self._content_toolbar.set_content(self._detail_panel)
         else:
             self._content_toolbar.set_content(self._empty_status)
