@@ -557,19 +557,27 @@ class OverviewApp(App):
             self.set_status("Focus: no PID available.")
             return
 
+        # Delegate D-Bus and /proc work to a background thread.
+        self._do_focus_window(row_key, pid)
+
+    @work(thread=True, exclusive=True)
+    def _do_focus_window(self, row_key: str, pid: int) -> None:
+        """Background worker: find and activate the terminal window via D-Bus."""
         from claude_overview.compositor.gnome import GnomeCompositor
         from claude_overview.process.tree import find_terminal_ancestor
 
         compositor = GnomeCompositor()
         if not compositor.is_available():
-            self.set_status("Focus: compositor not available.")
+            self.call_from_thread(self.set_status, "Focus: compositor not available.")
             return
 
         windows = compositor.list_windows()
         window_pids = {w["pid"] for w in windows}
         ancestor = find_terminal_ancestor(pid, window_pids)
         if ancestor is None:
-            self.set_status(f"Focus: window not found for {row_key[:8]}.")
+            self.call_from_thread(
+                self.set_status, f"Focus: window not found for {row_key[:8]}.",
+            )
             return
 
         win = next((w for w in windows if w["pid"] == ancestor), None)
@@ -578,11 +586,16 @@ class OverviewApp(App):
                 compositor.activate(win["id"])
             except Exception as exc:
                 log.warning("Failed to activate window for %s: %s", row_key[:8], exc)
-                self.set_status(f"Focus: failed to activate window for {row_key[:8]}.")
+                self.call_from_thread(
+                    self.set_status,
+                    f"Focus: failed to activate window for {row_key[:8]}.",
+                )
                 return
-            self.set_status(f"Focused {row_key[:8]}.")
+            self.call_from_thread(self.set_status, f"Focused {row_key[:8]}.")
         else:
-            self.set_status(f"Focus: window not found for {row_key[:8]}.")
+            self.call_from_thread(
+                self.set_status, f"Focus: window not found for {row_key[:8]}.",
+            )
 
     def action_detail(self) -> None:
         """Open detail overlay for the cursor row."""
