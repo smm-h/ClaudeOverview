@@ -262,10 +262,10 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Session section.
         session_section = Adw.ShortcutsSection(title="Session")
         for title, accel in [
-            ("Pause", "<Control>s"),
-            ("Resume", "<Control>o"),
-            ("Focus terminal", "f"),
-            ("Delete", "Delete"),
+            ("Pause", "<Control>p"),
+            ("Resume", "<Control>r"),
+            ("Focus terminal", "<Control>g"),
+            ("Delete", "<Control>Delete"),
         ]:
             session_section.add(Adw.ShortcutsItem(
                 title=title, accelerator=accel,
@@ -307,8 +307,8 @@ class OverviewWindow(Adw.ApplicationWindow):
 
             checks = [
                 _check_sessions_dir(),
-                _check_binary("claude"),
-                _check_binary("ptyxis"),
+                _check_binary("claude", "Claude CLI"),
+                _check_binary("ptyxis", "Terminal emulator"),
                 _check_window_calls_extension(),
                 _check_mutter_display_config(),
                 _check_stale_sessions(),
@@ -319,7 +319,7 @@ class OverviewWindow(Adw.ApplicationWindow):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _show_check_env_results(
-        self, checks: list[tuple[str, str]]
+        self, checks: list[tuple[str, str, str]]
     ) -> bool:
         """Show health check results in an alert dialog (main thread)."""
         # Icon name and CSS class for each check level.
@@ -332,14 +332,14 @@ class OverviewWindow(Adw.ApplicationWindow):
         listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
         listbox.add_css_class("boxed-list")
 
-        for level, msg in checks:
+        for level, title, subtitle in checks:
             icon_name, css_class = _LEVEL_STYLE.get(
                 level, ("dialog-information-symbolic", "")
             )
             icon = Gtk.Image.new_from_icon_name(icon_name)
             icon.add_css_class(css_class)
 
-            row = Adw.ActionRow(title=msg)
+            row = Adw.ActionRow(title=title, subtitle=subtitle)
             row.add_prefix(icon)
             listbox.append(row)
 
@@ -479,15 +479,7 @@ class OverviewWindow(Adw.ApplicationWindow):
         _param: GLib.Variant | None,
         action_name: str,
     ) -> None:
-        """Handle keyboard shortcut actions by delegating to _on_detail_action.
-
-        Non-modifier shortcuts (f, Delete) are suppressed while the search
-        bar is active to avoid interfering with text entry.
-        """
-        # Suppress unmodified-key shortcuts when the search entry has focus.
-        unmodified = {"focus-session", "delete-session"}
-        if action_name in unmodified and self._search_entry.has_focus():
-            return
+        """Handle keyboard shortcut actions by delegating to _on_detail_action."""
 
         row_dict = self._get_selected_row_dict()
         if row_dict is None:
@@ -808,6 +800,11 @@ class OverviewWindow(Adw.ApplicationWindow):
         Filtering (search + ended toggle) is handled by the GtkListBox
         filter function, so all rows are added unconditionally here.
         """
+        # Guard against GTK emitting row-selected(None) during removal,
+        # which would clear _selected_session_id before _restore_selection
+        # gets a chance to use it.
+        self._restoring_selection = True
+
         # Clear existing rows.
         while (child := self._session_list.get_row_at_index(0)) is not None:
             self._session_list.remove(child)
@@ -858,6 +855,10 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         # Install (or re-install) the unified filter function.
         self._session_list.set_filter_func(self._filter_func)
+
+        # All rows are back -- drop the guard so _restore_selection's
+        # select_row call (and its own guard) works normally.
+        self._restoring_selection = False
 
         # Preserve selection: re-select the previously selected session if
         # it still exists in the list; otherwise clear the detail panel.
@@ -953,10 +954,10 @@ class OverviewApp(Adw.Application):
         self.set_accels_for_action("win.new-session", ["<Control>n"])
 
         # Phase 3: keyboard shortcuts for session actions.
-        self.set_accels_for_action("win.pause-session", ["<Control>s"])
-        self.set_accels_for_action("win.resume-session", ["<Control>o"])
-        self.set_accels_for_action("win.delete-session", ["Delete"])
-        self.set_accels_for_action("win.focus-session", ["f"])
+        self.set_accels_for_action("win.pause-session", ["<Control>p"])
+        self.set_accels_for_action("win.resume-session", ["<Control>r"])
+        self.set_accels_for_action("win.delete-session", ["<Control>Delete"])
+        self.set_accels_for_action("win.focus-session", ["<Control>g"])
 
         # Phase 7: Ctrl+? to open keyboard shortcuts dialog.
         self.set_accels_for_action("win.show-help-overlay", ["<Control>question"])
