@@ -23,18 +23,45 @@ from gi.repository import Adw, Gio, Gtk  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
-def _scan_profiles() -> list[str]:
-    """Return a list of Claude profile directory paths.
+def _is_valid_claude_profile(path: Path) -> bool:
+    """Check whether *path* looks like a real Claude profile directory.
 
-    Scans for ``~/.claude`` and ``~/.claude-*`` directories.
+    A valid profile must contain at least one of: ``settings.json``,
+    ``credentials.json``, ``.credentials.json``, a ``projects/`` dir,
+    or a ``sessions/`` dir.
+    """
+    markers = (
+        path / "settings.json",
+        path / "credentials.json",
+        path / ".credentials.json",
+        path / "projects",
+        path / "sessions",
+    )
+    return any(m.exists() for m in markers)
+
+
+def _profile_display_name(full_path: str) -> str:
+    """Derive a short display name from a full profile path.
+
+    ``~/.claude`` becomes ``claude``; ``~/.claude-work`` becomes
+    ``claude-work``, etc.  The leading dot is stripped for cleanliness.
+    """
+    return Path(full_path).name.lstrip(".")
+
+
+def _scan_profiles() -> list[str]:
+    """Return a list of validated Claude profile directory paths.
+
+    Scans for ``~/.claude`` and ``~/.claude-*`` directories, keeping only
+    those that contain recognised Claude config markers.
     """
     home = Path.home()
     profiles: list[str] = []
     base = home / ".claude"
-    if base.is_dir():
+    if base.is_dir() and _is_valid_claude_profile(base):
         profiles.append(str(base))
     for d in sorted(home.glob(".claude-*")):
-        if d.is_dir():
+        if d.is_dir() and _is_valid_claude_profile(d):
             profiles.append(str(d))
     return profiles
 
@@ -92,21 +119,22 @@ def show_new_session_dialog(
     group.add(dir_row)
 
     # Profile dropdown row.
-    profiles = _scan_profiles()
-    # Build a Gtk.StringList model for the DropDown.
+    # _scan_profiles() returns full paths; we show short display names in the
+    # dropdown but keep the full paths for the launch callback.
+    profile_paths = _scan_profiles()
     profile_model = Gtk.StringList()
     # First entry is a no-profile sentinel shown as "(default)".
     profile_model.append("(default)")
-    for p in profiles:
-        profile_model.append(p)
+    for p in profile_paths:
+        profile_model.append(_profile_display_name(p))
 
     profile_row = Adw.ComboRow(title="Profile")
     profile_row.set_model(profile_model)
     # Default selection: index 0 = "(default)" when ~/.claude is the only
     # profile; otherwise still 0 which is the "(default)" sentinel.
-    # If ~/.claude exists it's profiles[0], map it to model index 1.
+    # If ~/.claude exists it's profile_paths[0], map it to model index 1.
     default_profile = str(Path.home() / ".claude")
-    if default_profile in profiles:
+    if default_profile in profile_paths:
         # Select the actual ~/.claude entry (index 1 in model since index 0
         # is the "(default)" sentinel).
         profile_row.set_selected(1)
@@ -162,7 +190,9 @@ def show_new_session_dialog(
         if selected_idx == 0:
             profile = None  # "(default)" sentinel
         else:
-            profile = profile_model.get_string(selected_idx)
+            # Map dropdown index back to full path (index 1 corresponds to
+            # profile_paths[0], etc.).
+            profile = profile_paths[selected_idx - 1]
 
         flags = flags_row.get_text().strip() or None
 
