@@ -54,6 +54,10 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._managed_timer_id: int = 0
         self._orphan_timer_id: int = 0
 
+        # Race guards: prevent overlapping discovery threads.
+        self._refresh_in_flight: bool = False
+        self._orphan_scan_in_flight: bool = False
+
         self._build_ui()
 
     # -- UI construction ------------------------------------------------------
@@ -160,8 +164,19 @@ class OverviewWindow(Adw.ApplicationWindow):
         toggle_search_action.connect("activate", self._on_toggle_search)
         self.add_action(toggle_search_action)
 
+        # M4: Empty-state placeholder shown when list has no visible rows.
+        placeholder = Adw.StatusPage(
+            title="No sessions",
+            description="Use the + button to create one",
+            icon_name="info-symbolic",
+        )
+        self._session_list.set_placeholder(placeholder)
+
         self._populate_sessions()
         self._start_timers()
+
+        # M1: Cancel timers when the window is destroyed.
+        self.connect("destroy", self._on_window_destroy)
 
     # -- Phase 1.6: Search action callback ------------------------------------
 
@@ -170,6 +185,17 @@ class OverviewWindow(Adw.ApplicationWindow):
     ) -> None:
         """Toggle the search bar open/closed via Ctrl+F."""
         self._search_btn.set_active(not self._search_btn.get_active())
+
+    # -- M1: Timer cleanup on window close -------------------------------------
+
+    def _on_window_destroy(self, _widget: Gtk.Widget) -> None:
+        """Cancel periodic timers so callbacks don't fire after teardown."""
+        if self._managed_timer_id:
+            GLib.source_remove(self._managed_timer_id)
+            self._managed_timer_id = 0
+        if self._orphan_timer_id:
+            GLib.source_remove(self._orphan_timer_id)
+            self._orphan_timer_id = 0
 
     # -- Phase 1.4: Status icon factory ---------------------------------------
 
@@ -206,6 +232,10 @@ class OverviewWindow(Adw.ApplicationWindow):
 
     def _scan_orphans(self) -> None:
         """Spawn a background thread to discover unmanaged sessions."""
+        if self._orphan_scan_in_flight:
+            return
+        self._orphan_scan_in_flight = True
+
         # Snapshot current managed sets so the thread reads consistent data.
         sids = self._managed_session_ids.copy()
         pids = self._managed_pids.copy()
@@ -222,6 +252,7 @@ class OverviewWindow(Adw.ApplicationWindow):
         Replaces any existing UNMANAGED rows, re-sorts, and rebuilds.
         Returns False so GLib.idle_add does not reschedule.
         """
+        self._orphan_scan_in_flight = False
         # Strip old unmanaged rows and append new ones.
         managed = [
             r for r in self._all_rows if r["status"] is not EffectiveStatus.UNMANAGED
@@ -235,6 +266,9 @@ class OverviewWindow(Adw.ApplicationWindow):
 
     def _populate_sessions(self) -> None:
         """Kick off managed-session discovery in a background thread."""
+        if self._refresh_in_flight:
+            return
+        self._refresh_in_flight = True
 
         def _discover() -> None:
             rows, sids, pids = discover_managed_sessions()
@@ -254,6 +288,7 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         Returns False so GLib.idle_add does not reschedule.
         """
+        self._refresh_in_flight = False
         self._managed_session_ids = managed_session_ids
         self._managed_pids = managed_pids
 
@@ -347,6 +382,7 @@ class OverviewWindow(Adw.ApplicationWindow):
                 row_dict.get("id", ""),
                 row_dict.get("directory", ""),
                 row_dict.get("branch", ""),
+                row_dict.get("launcher", ""),
                 row_dict["status"].value,
                 child.get_title(),
             ]
@@ -407,6 +443,13 @@ class OverviewApp(Adw.Application):
         win = self.props.active_window
         if not win:
             win = OverviewWindow(application=self)
+
+        # L4: Ctrl+Q to quit the application.
+        quit_action = Gio.SimpleAction(name="quit")
+        quit_action.connect("activate", lambda *_: self.quit())
+        self.add_action(quit_action)
+        self.set_accels_for_action("app.quit", ["<Control>q"])
+
         # Register Ctrl+F accelerator for the search toggle action.
         self.set_accels_for_action("win.toggle-search", ["<Control>f"])
         win.present()
@@ -415,4 +458,5 @@ class OverviewApp(Adw.Application):
 def run_gui() -> None:
     """Create and run the GTK4 application."""
     app = OverviewApp()
-    app.run()
+    # Pass empty argv to avoid leaking CLI subcommands to GApplication.
+    app.run([])
