@@ -154,21 +154,39 @@ def _epoch_ms_to_iso(epoch_ms: int) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Main discovery
+# Sorting helper
 # ---------------------------------------------------------------------------
 
 
-def discover_sessions() -> list[dict]:
-    """Discover all sessions from BetterClaude state files and Claude PID files.
+def _sort_rows(rows: list[dict]) -> None:
+    """Sort rows in-place by status priority, then by created_at descending."""
+    rows.sort(
+        key=lambda r: (
+            _STATUS_PRIORITY.get(r["status"], 99),
+            _invert_string(r.get("created_at", "")),
+        ),
+    )
 
-    Returns a sorted list of row dicts ready for SessionTable.refresh_data().
-    Each dict has keys: id, status, pid, directory, branch, launcher,
-    created_at, state.
+
+# ---------------------------------------------------------------------------
+# Split discovery: managed (fast) vs unmanaged (slow)
+# ---------------------------------------------------------------------------
+
+
+def discover_managed_sessions() -> tuple[list[dict], set[str], set[int]]:
+    """Fast path: read BetterClaude state files and derive effective status.
+
+    Also scans Claude PID files to build a session-id -> PID fallback map
+    (needed for the PID mismatch fix where the stored PID is a dead terminal
+    launcher like ptyxis). This PID scan is fast because it only reads small
+    JSON files and checks /proc -- no heavy work.
+
+    Returns:
+        (rows, managed_session_ids, managed_pids) -- the rows are sorted,
+        and the two sets are needed by discover_unmanaged_sessions() to
+        filter out already-managed entries.
     """
-    # Step 1: Scan Claude PID files for live processes.
-    # Done first so we can build a session-id -> PID lookup that
-    # _derive_effective_status uses as a fallback when the stored PID
-    # is a dead terminal launcher (e.g. ptyxis exits after spawning).
+    # Scan Claude PID files for the session-id -> PID fallback map.
     pid_entries = _scan_claude_pid_files()
     claude_pid_by_session: dict[str, int] = {
         e["session_id"]: e["pid"]
@@ -176,10 +194,8 @@ def discover_sessions() -> list[dict]:
         if e["session_id"]
     }
 
-    # Step 2: Read all BetterClaude state files.
     states = read_all_states()
 
-    # Step 3: Derive effective status for each and build row dicts.
     rows: list[dict] = []
     managed_session_ids: set[str] = set()
     managed_pids: set[int] = set()
@@ -203,7 +219,24 @@ def discover_sessions() -> list[dict]:
             "state": state,
         })
 
-    # Step 4: Find unmanaged sessions (live Claude PIDs not in BetterClaude state).
+    _sort_rows(rows)
+    return rows, managed_session_ids, managed_pids
+
+
+def discover_unmanaged_sessions(
+    managed_session_ids: set[str],
+    managed_pids: set[int],
+) -> list[dict]:
+    """Slow path: scan Claude PID files for sessions not in BetterClaude state.
+
+    This re-scans Claude PID files (which involves is_claude_process checks)
+    and filters out entries already covered by managed sessions.
+
+    Returns sorted unmanaged rows.
+    """
+    pid_entries = _scan_claude_pid_files()
+    rows: list[dict] = []
+
     for entry in pid_entries:
         if entry["session_id"] in managed_session_ids:
             continue
@@ -223,18 +256,27 @@ def discover_sessions() -> list[dict]:
             "state": None,
         })
 
-    # Step 5: Sort by status priority (running first), then by created_at
-    # descending (newer sessions first within the same priority).
-    # ISO 8601 strings are lexicographically sortable, so we invert them
-    # to achieve descending order.
-    rows.sort(
-        key=lambda r: (
-            _STATUS_PRIORITY.get(r["status"], 99),
-            _invert_string(r.get("created_at", "")),
-        ),
-    )
-
+    _sort_rows(rows)
     return rows
+
+
+# ---------------------------------------------------------------------------
+# Combined discovery (convenience for non-TUI callers like check.py)
+# ---------------------------------------------------------------------------
+
+
+def discover_sessions() -> list[dict]:
+    """Discover all sessions from BetterClaude state files and Claude PID files.
+
+    Returns a sorted list of row dicts ready for SessionTable.refresh_data().
+    Each dict has keys: id, status, pid, directory, branch, launcher,
+    created_at, state.
+    """
+    managed_rows, managed_sids, managed_pids = discover_managed_sessions()
+    unmanaged_rows = discover_unmanaged_sessions(managed_sids, managed_pids)
+    all_rows = managed_rows + unmanaged_rows
+    _sort_rows(all_rows)
+    return all_rows
 
 
 def _invert_string(s: str) -> str:

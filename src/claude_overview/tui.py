@@ -19,7 +19,12 @@ from textual.binding import Binding
 from textual.widgets import Footer, Header, Input, Static
 from textual import work
 
-from claude_overview.state.discovery import discover_sessions
+from claude_overview.state.discovery import (
+    discover_managed_sessions,
+    discover_sessions,
+    discover_unmanaged_sessions,
+    _sort_rows,
+)
 from claude_overview.state.schema import EffectiveStatus
 from claude_overview.widgets.prompts import NewSessionPrompt
 from claude_overview.widgets.search_bar import SearchBar
@@ -46,6 +51,7 @@ class OverviewApp(App):
 
     BINDINGS = [
         Binding("ctrl+r", "refresh_table", "Refresh"),
+        Binding("ctrl+d", "full_discovery", "Full scan", key_display="ctrl+D"),
         Binding("ctrl+s", "pause", "Pause", key_display="ctrl+S"),
         Binding("ctrl+o", "resume", "Resume", key_display="ctrl+O"),
         Binding("ctrl+n", "new_session", "New", key_display="ctrl+N"),
@@ -67,6 +73,9 @@ class OverviewApp(App):
         self._all_rows: list[dict] = []
         # Whether to show ENDED sessions in the table.
         self._show_ended: bool = False
+        # Cached sets from the last managed discovery, used by orphan scan.
+        self._managed_session_ids: set[str] = set()
+        self._managed_pids: set[int] = set()
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -101,6 +110,9 @@ class OverviewApp(App):
         else:
             self.action_refresh_table()
             self._run_startup_checks()
+
+        # Periodic background orphan scan every 30 seconds.
+        self.set_interval(30, self._periodic_orphan_scan)
 
     @work(thread=True)
     def _run_startup_checks(self) -> None:
@@ -170,9 +182,53 @@ class OverviewApp(App):
     # ------------------------------------------------------------------
 
     def action_refresh_table(self) -> None:
-        self.set_status("Refreshing...")
-        rows = discover_sessions()
+        """Refresh with managed sessions only (fast path). Orphans come via timer."""
+        self._do_refresh_managed()
 
+    @work(thread=True, exclusive=True, group="refresh")
+    def _do_refresh_managed(self) -> None:
+        """Worker: discover managed sessions and update the table."""
+        managed_rows, sids, pids = discover_managed_sessions()
+        self._managed_session_ids = sids
+        self._managed_pids = pids
+        self.call_from_thread(self._update_table_with_rows, managed_rows)
+
+    def _periodic_orphan_scan(self) -> None:
+        """Timer callback: kick off a background orphan scan."""
+        self._do_orphan_scan()
+
+    @work(thread=True, exclusive=True, group="orphan_scan")
+    def _do_orphan_scan(self) -> None:
+        """Worker: discover unmanaged sessions and merge into the table."""
+        unmanaged = discover_unmanaged_sessions(
+            self._managed_session_ids, self._managed_pids,
+        )
+        if unmanaged:
+            self.call_from_thread(self._merge_unmanaged_rows, unmanaged)
+
+    def _merge_unmanaged_rows(self, unmanaged: list[dict]) -> None:
+        """Merge unmanaged rows into _all_rows, replacing any previous unmanaged entries."""
+        # Remove old unmanaged rows, add new ones, re-sort.
+        managed = [r for r in self._all_rows if r["status"] != EffectiveStatus.UNMANAGED]
+        combined = managed + unmanaged
+        _sort_rows(combined)
+        self._update_table_with_rows(combined)
+
+    def action_full_discovery(self) -> None:
+        """Full discovery: managed + unmanaged in one shot (Ctrl+D)."""
+        self._do_full_discovery()
+
+    @work(thread=True, exclusive=True, group="refresh")
+    def _do_full_discovery(self) -> None:
+        """Worker: run combined discovery (managed + unmanaged)."""
+        rows = discover_sessions()
+        self.call_from_thread(self._update_table_with_rows, rows)
+
+    def _update_table_with_rows(self, rows: list[dict]) -> None:
+        """Apply ended filter, update _all_rows, refresh table and status bar.
+
+        Must be called on the main thread.
+        """
         # Filter out ended sessions unless toggled on.
         if not self._show_ended:
             rows = [r for r in rows if r["status"] != EffectiveStatus.ENDED]
@@ -187,13 +243,14 @@ class OverviewApp(App):
         else:
             table.refresh_data(rows)
 
-        # Build status summary counts for the status bar.
-        # Use the full (unfiltered) rows for the summary.
+        self._update_status_bar(rows)
+
+    def _update_status_bar(self, rows: list[dict]) -> None:
+        """Build and display status summary counts from the full row list."""
         counts: dict[str, int] = {}
         for row in rows:
             label = row["status"].value
             counts[label] = counts.get(label, 0) + 1
-        # Display in priority order, only non-zero counts.
         priority_order = [
             EffectiveStatus.RUNNING,
             EffectiveStatus.UNMANAGED,
@@ -485,8 +542,8 @@ class OverviewApp(App):
         cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
         row_key = cell_key.row_key.value
 
-        rows = discover_sessions()
-        row = next((r for r in rows if r["id"] == row_key), None)
+        # Use cached rows instead of re-scanning.
+        row = next((r for r in self._all_rows if r["id"] == row_key), None)
         if row is None or row["status"] != EffectiveStatus.RUNNING:
             self.set_status("Focus: session is not running.")
             return
@@ -535,9 +592,8 @@ class OverviewApp(App):
         cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
         row_key = cell_key.row_key.value
 
-        # Find the row data to get status and PID.
-        rows = discover_sessions()
-        row = next((r for r in rows if r["id"] == row_key), None)
+        # Use cached rows instead of re-scanning.
+        row = next((r for r in self._all_rows if r["id"] == row_key), None)
         if row is None:
             self.set_status(f"Session {row_key[:8]} not found.")
             return
@@ -561,8 +617,8 @@ class OverviewApp(App):
         cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
         row_key = cell_key.row_key.value
 
-        rows = discover_sessions()
-        row = next((r for r in rows if r["id"] == row_key), None)
+        # Use cached rows instead of re-scanning.
+        row = next((r for r in self._all_rows if r["id"] == row_key), None)
         if row is None:
             self.set_status(f"Session {row_key[:8]} not found.")
             return
@@ -584,8 +640,8 @@ class OverviewApp(App):
         cell_key = table.coordinate_to_cell_key(table.cursor_coordinate)
         row_key = cell_key.row_key.value
 
-        rows = discover_sessions()
-        row = next((r for r in rows if r["id"] == row_key), None)
+        # Use cached rows instead of re-scanning.
+        row = next((r for r in self._all_rows if r["id"] == row_key), None)
         if row is None or row["status"] != EffectiveStatus.UNMANAGED:
             self.set_status("Adopt: session is not unmanaged.")
             return
