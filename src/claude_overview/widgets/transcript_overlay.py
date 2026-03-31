@@ -3,15 +3,16 @@
 Opened via the L key on a selected session row. Displays all messages
 as one-line summaries with expand/collapse via Enter or Space. Starts
 scrolled to the bottom (most recent messages). Escape closes.
+
+Uses ListView + ListItem for proper keyboard navigation and focus handling.
 """
 
 from __future__ import annotations
 
 from textual.app import ComposeResult
 from textual.binding import Binding
-from textual.containers import ScrollableContainer
 from textual.screen import ModalScreen
-from textual.widgets import Static
+from textual.widgets import ListView, ListItem, Static
 
 from claude_overview.transcript.formatter import (
     format_message_expanded,
@@ -27,13 +28,12 @@ class TranscriptOverlay(ModalScreen[None]):
     TranscriptOverlay {
         align: center middle;
     }
-    #transcript-container {
+    #transcript-list {
         width: 90%;
         height: 90%;
         border: thick $background;
         background: $surface;
         padding: 1 2;
-        overflow-y: auto;
     }
     .msg-line {
         height: auto;
@@ -48,8 +48,8 @@ class TranscriptOverlay(ModalScreen[None]):
 
     BINDINGS = [
         Binding("escape", "dismiss_overlay", "Close"),
+        # Space toggles expand/collapse; Enter is handled via ListView.Selected
         Binding("space", "toggle_expand", "Expand/Collapse", show=False),
-        Binding("enter", "toggle_expand", "Expand/Collapse", show=False),
     ]
 
     def __init__(self, session_id: str, transcript_path: str | None = None):
@@ -58,29 +58,28 @@ class TranscriptOverlay(ModalScreen[None]):
         self._transcript_path = transcript_path
         self._reader: TranscriptReader | None = None
         self._expanded: set[int] = set()  # indices of expanded messages
-        # Map widget IDs to line indices for quick lookup
+        # Map widget IDs to message indices for quick lookup
         self._widget_index: dict[str, int] = {}
 
     def compose(self) -> ComposeResult:
-        yield ScrollableContainer(id="transcript-container")
+        yield ListView(id="transcript-list")
 
     def on_mount(self) -> None:
         self._load_transcript()
 
     def _load_transcript(self) -> None:
         path = resolve_transcript_path(self._session_id, self._transcript_path)
+        lv = self.query_one("#transcript-list", ListView)
+
         if path is None:
-            container = self.query_one("#transcript-container")
-            container.mount(Static("No transcript found for this session."))
+            lv.mount(ListItem(Static("No transcript found for this session.")))
             return
 
         self._reader = TranscriptReader(path)
         count = self._reader.load()
 
-        container = self.query_one("#transcript-container")
-
         if count == 0:
-            container.mount(Static("Transcript is empty."))
+            lv.mount(ListItem(Static("Transcript is empty.")))
             return
 
         for i in range(count):
@@ -89,39 +88,42 @@ class TranscriptOverlay(ModalScreen[None]):
                 continue
             line = format_message_line(data)
             widget_id = f"msg-{i}"
-            widget = Static(line, id=widget_id, classes="msg-line")
+            static = Static(line, id=widget_id, classes="msg-line")
             self._widget_index[widget_id] = i
-            container.mount(widget)
+            lv.append(ListItem(static))
 
         # Scroll to bottom to show most recent messages
-        container.scroll_end(animate=False)
+        lv.scroll_end(animate=False)
 
     def action_dismiss_overlay(self) -> None:
         self.dismiss(None)
 
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        """Enter key pressed on a highlighted item -- toggle expand/collapse."""
+        self._toggle_from_list_item(event.item)
+
     def action_toggle_expand(self) -> None:
-        """Toggle expand/collapse on the last clicked message widget."""
-        # Find which Static widget is focused or was clicked.
-        # In a ScrollableContainer the container itself holds focus,
-        # so we use the scroll position to find the "current" message.
-        # A simpler approach: toggle the first visible message or
-        # let clicks handle it. For keyboard, we look at the focused widget.
-        focused = self.focused
-        if focused is None:
+        """Space key: toggle expand/collapse on the currently highlighted item."""
+        lv = self.query_one("#transcript-list", ListView)
+        if lv.index is not None and 0 <= lv.index < len(lv.children):
+            item = lv.children[lv.index]
+            if isinstance(item, ListItem):
+                self._toggle_from_list_item(item)
+
+    def _toggle_from_list_item(self, item: ListItem) -> None:
+        """Find the Static inside a ListItem and toggle its message."""
+        try:
+            static = item.query_one(Static)
+        except Exception:
             return
-        # If the focused widget is a message, toggle it
-        wid = focused.id
+        wid = static.id
         if wid and wid in self._widget_index:
             self._toggle_message(wid)
 
     def on_click(self, event) -> None:
         """Handle clicks on message widgets to expand/collapse them."""
         # Walk up from the click target to find a msg-* widget
-        widget = event.widget if hasattr(event, "widget") else None
-        if widget is None:
-            return
-        # Check the widget itself and its ancestors for a msg-* id
-        current = widget
+        current = event.widget if hasattr(event, "widget") else None
         while current is not None:
             wid = getattr(current, "id", None)
             if wid and wid in self._widget_index:
