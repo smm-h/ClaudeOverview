@@ -22,7 +22,7 @@ from claude_overview.state.schema import (
     SessionState,
     StoredStatus,
 )
-from claude_overview.state.store import ensure_sessions_dir, write_state
+from claude_overview.state.store import delete_state, ensure_sessions_dir, write_state
 from claude_overview.terminal.ptyxis import PtyxisAdapter
 
 
@@ -205,15 +205,19 @@ def launch_session(
     )
     write_state(state)
 
-    # Launch terminal
+    # Launch terminal -- clean up the state file if the launch fails
     adapter = PtyxisAdapter()
-    pid = adapter.launch(
-        session_id=sid,
-        name=display_name,
-        cwd=resolved_cwd,
-        claude_command=claude_cmd,
-        env=env,
-    )
+    try:
+        pid = adapter.launch(
+            session_id=sid,
+            name=display_name,
+            cwd=resolved_cwd,
+            claude_command=claude_cmd,
+            env=env,
+        )
+    except BaseException:
+        delete_state(sid)
+        raise
 
     # Update state with the terminal PID
     state.pid = pid
