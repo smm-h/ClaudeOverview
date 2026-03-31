@@ -9,8 +9,11 @@ from it (leniently, filling missing optional fields with defaults).
 from __future__ import annotations
 
 import enum
+import logging
 from dataclasses import dataclass, field
 from typing import Any
+
+log = logging.getLogger(__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -268,14 +271,22 @@ class SessionState:
 
         Lenient: missing optional sections default to empty sub-objects.
         The `status` string is mapped back to `StoredStatus`; unknown values
-        fall back to ACTIVE so we don't crash on forward-compatible files.
+        fall back to ENDED (the safest terminal state) and log a warning.
         """
-        # Parse status leniently -- unknown values default to ACTIVE
+        # Parse status leniently -- unknown values default to ENDED (the
+        # safest terminal state).  Defaulting to ACTIVE would resurrect
+        # sessions that may actually be finished, causing stale-session
+        # warnings and incorrect UI state.
         raw_status = data.get("status", "active")
         try:
             status = StoredStatus(raw_status)
         except ValueError:
-            status = StoredStatus.ACTIVE
+            log.warning(
+                "Unknown stored status %r for session %s; defaulting to ENDED",
+                raw_status,
+                data.get("id", "<no-id>"),
+            )
+            status = StoredStatus.ENDED
 
         return cls(
             version=data.get("version", 1),
