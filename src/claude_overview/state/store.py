@@ -78,6 +78,7 @@ def _atomic_write(path: Path, data: dict) -> None:
 
 def write_state(session: SessionState) -> None:
     """Atomically write a session state to its JSON file."""
+    ensure_sessions_dir()
     path = get_sessions_dir() / f"{session.id}.json"
     _atomic_write(path, session.to_dict())
 
