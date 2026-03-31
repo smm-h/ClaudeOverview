@@ -293,7 +293,7 @@ class OverviewApp(App):
         paused = 0
         skipped = 0
 
-        rows = discover_sessions()
+        rows, _, _ = discover_managed_sessions()
 
         for sid in session_ids:
             # Find the row for this session.
@@ -403,7 +403,7 @@ class OverviewApp(App):
         resumed = 0
         skipped = 0
 
-        rows = discover_sessions()
+        rows, _, _ = discover_managed_sessions()
 
         for sid in session_ids:
             row = next((r for r in rows if r["id"] == sid), None)
@@ -792,7 +792,7 @@ class OverviewApp(App):
         from claude_overview.process.tree import is_pid_alive
         from claude_overview.state.store import delete_state
 
-        rows = discover_sessions()
+        rows, _, _ = discover_managed_sessions()
         deleted = 0
 
         for sid in session_ids:
