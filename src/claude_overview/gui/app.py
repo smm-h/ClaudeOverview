@@ -17,6 +17,7 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
 
+from claude_overview.gui.detail_panel import DetailPanel
 from claude_overview.state.discovery import (
     _sort_rows,
     discover_managed_sessions,
@@ -57,6 +58,9 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Race guards: prevent overlapping discovery threads.
         self._refresh_in_flight: bool = False
         self._orphan_scan_in_flight: bool = False
+
+        # Track the currently selected session ID for selection preservation.
+        self._selected_session_id: str | None = None
 
         self._build_ui()
 
@@ -122,21 +126,23 @@ class OverviewWindow(Adw.ApplicationWindow):
             child=sidebar_toolbar,
         )
 
-        # Content: header + placeholder status page
+        # Content: header + detail panel (or empty status page)
         content_header = Adw.HeaderBar()
 
-        status_page = Adw.StatusPage(
+        self._empty_status = Adw.StatusPage(
             title="Select a session",
             icon_name="dialog-information-symbolic",
         )
+        self._detail_panel = DetailPanel()
 
-        content_toolbar = Adw.ToolbarView()
-        content_toolbar.add_top_bar(content_header)
-        content_toolbar.set_content(status_page)
+        self._content_toolbar = Adw.ToolbarView()
+        self._content_toolbar.add_top_bar(content_header)
+        # Default to the empty status page until a session is selected.
+        self._content_toolbar.set_content(self._empty_status)
 
         content_page = Adw.NavigationPage(
             title="Overview",
-            child=content_toolbar,
+            child=self._content_toolbar,
         )
 
         # Split view combining sidebar and content
@@ -172,6 +178,9 @@ class OverviewWindow(Adw.ApplicationWindow):
         )
         self._session_list.set_placeholder(placeholder)
 
+        # Phase 2: connect selection to detail panel.
+        self._session_list.connect("row-selected", self._on_session_selected)
+
         self._populate_sessions()
         self._start_timers()
 
@@ -185,6 +194,24 @@ class OverviewWindow(Adw.ApplicationWindow):
     ) -> None:
         """Toggle the search bar open/closed via Ctrl+F."""
         self._search_btn.set_active(not self._search_btn.get_active())
+
+    # -- Phase 2: Session selection -> detail panel -----------------------------
+
+    def _on_session_selected(
+        self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None
+    ) -> None:
+        """Show the detail panel for the selected session, or the empty page."""
+        if row is None:
+            self._selected_session_id = None
+            self._detail_panel.clear()
+            self._content_toolbar.set_content(self._empty_status)
+            return
+
+        child = row.get_child()
+        row_dict = child._session_row  # type: ignore[union-attr]
+        self._selected_session_id = row_dict["id"]
+        self._detail_panel.show_session(row_dict)
+        self._content_toolbar.set_content(self._detail_panel)
 
     # -- M1: Timer cleanup on window close -------------------------------------
 
@@ -360,6 +387,10 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Install (or re-install) the unified filter function.
         self._session_list.set_filter_func(self._filter_func)
 
+        # Preserve selection: re-select the previously selected session if
+        # it still exists in the list; otherwise clear the detail panel.
+        self._restore_selection()
+
     # -- Filtering (search + ended toggle) ------------------------------------
 
     def _filter_func(self, row: Gtk.ListBoxRow) -> bool:
@@ -396,6 +427,32 @@ class OverviewWindow(Adw.ApplicationWindow):
         """Show or hide ended sessions when the toggle changes."""
         self._show_ended = btn.get_active()
         self._session_list.invalidate_filter()
+
+    # -- Selection preservation ------------------------------------------------
+
+    def _restore_selection(self) -> None:
+        """Re-select the previously selected session after a list rebuild.
+
+        If the session ID is no longer in the list, clear the detail panel.
+        """
+        if self._selected_session_id is None:
+            return
+
+        idx = 0
+        while (row := self._session_list.get_row_at_index(idx)) is not None:
+            child = row.get_child()
+            row_dict = child._session_row  # type: ignore[union-attr]
+            if row_dict["id"] == self._selected_session_id:
+                self._session_list.select_row(row)
+                # Also refresh the detail panel with potentially updated data.
+                self._detail_panel.show_session(row_dict)
+                return
+            idx += 1
+
+        # Previously selected session is gone -- clear detail panel.
+        self._selected_session_id = None
+        self._detail_panel.clear()
+        self._content_toolbar.set_content(self._empty_status)
 
     # -- Helpers ---------------------------------------------------------------
 
