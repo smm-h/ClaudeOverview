@@ -11,24 +11,25 @@ import subprocess
 from pathlib import Path
 
 
-def _check_sessions_dir() -> tuple[str, str]:
+def _check_sessions_dir() -> tuple[str, str, str]:
     """Check whether ~/.betterclaude/sessions/ exists."""
     sessions_dir = Path.home() / ".betterclaude" / "sessions"
     if sessions_dir.is_dir():
         count = len(list(sessions_dir.glob("*.json")))
-        return "OK", f"~/.betterclaude/sessions/ exists ({count} files)"
-    return "WARN", "~/.betterclaude/sessions/ does not exist (run 'claude-overview' to create)"
+        noun = "session" if count == 1 else "sessions"
+        return "OK", "Session store", f"{count} saved {noun}"
+    return "WARN", "Session store", "Directory missing -- will be created on first session"
 
 
-def _check_binary(name: str) -> tuple[str, str]:
+def _check_binary(name: str, description: str) -> tuple[str, str, str]:
     """Check whether a binary is in PATH."""
     path = shutil.which(name)
     if path:
-        return "OK", f"{name}: {path}"
-    return "WARN", f"{name} not found in PATH"
+        return "OK", description, f"Found at {path}"
+    return "WARN", description, "Not found in PATH"
 
 
-def _check_window_calls_extension() -> tuple[str, str]:
+def _check_window_calls_extension() -> tuple[str, str, str]:
     """Check whether the window-calls GNOME Shell extension is enabled."""
     try:
         result = subprocess.run(
@@ -38,15 +39,19 @@ def _check_window_calls_extension() -> tuple[str, str]:
             timeout=5,
         )
         if "window-calls@domandoman.xyz" in result.stdout:
-            return "OK", "window-calls extension enabled"
-        return "WARN", "window-calls extension not found (focus/geometry features disabled)"
+            return "OK", "Window management", "window-calls extension enabled"
+        return (
+            "WARN",
+            "Window management",
+            "window-calls extension not enabled -- focus and geometry features unavailable",
+        )
     except FileNotFoundError:
-        return "WARN", "gnome-extensions not in PATH (cannot check window-calls)"
-    except Exception as exc:
-        return "WARN", f"window-calls check failed: {exc}"
+        return "WARN", "Window management", "Cannot verify -- gnome-extensions command not available"
+    except Exception:
+        return "WARN", "Window management", "Cannot verify -- check failed"
 
 
-def _check_mutter_display_config() -> tuple[str, str]:
+def _check_mutter_display_config() -> tuple[str, str, str]:
     """Check whether Mutter DisplayConfig is reachable via DBus."""
     try:
         from dasbus.connection import SessionMessageBus
@@ -60,12 +65,13 @@ def _check_mutter_display_config() -> tuple[str, str]:
         result = proxy.GetCurrentState()
         # result[2] is logical_monitors array
         monitor_count = len(result[2]) if len(result) > 2 else 0
-        return "OK", f"Mutter DisplayConfig: {monitor_count} monitor(s)"
-    except Exception as exc:
-        return "WARN", f"Mutter DisplayConfig not reachable: {exc}"
+        noun = "monitor" if monitor_count == 1 else "monitors"
+        return "OK", "Display layout", f"{monitor_count} {noun} detected"
+    except Exception:
+        return "WARN", "Display layout", "Could not query display configuration"
 
 
-def _check_stale_sessions() -> tuple[str, str]:
+def _check_stale_sessions() -> tuple[str, str, str]:
     """Count sessions with stored status ACTIVE but dead PIDs.
 
     Uses the same fallback logic as discovery: if the stored PID is a
@@ -97,11 +103,12 @@ def _check_stale_sessions() -> tuple[str, str]:
             stale += 1
 
     if stale:
-        return "WARN", f"{stale} stale session(s)"
-    return "OK", "0 stale session(s)"
+        noun = "session" if stale == 1 else "sessions"
+        return "WARN", "Session health", f"{stale} {noun} marked active but no longer running"
+    return "OK", "Session health", "All active sessions are running"
 
 
-def _check_orphaned_pid_files() -> tuple[str, str]:
+def _check_orphaned_pid_files() -> tuple[str, str, str]:
     """Count Claude PID files whose PIDs are no longer alive."""
     import orjson
     from claude_overview.process.tree import is_pid_alive
@@ -132,8 +139,10 @@ def _check_orphaned_pid_files() -> tuple[str, str]:
                 continue
 
     if orphaned:
-        return "WARN", f"{orphaned} orphaned Claude PID file(s)"
-    return "OK", "0 orphaned Claude PID file(s)"
+        if orphaned == 1:
+            return "WARN", "Claude PID files", "1 leftover file from a previous session"
+        return "WARN", "Claude PID files", f"{orphaned} leftover files from previous sessions"
+    return "OK", "Claude PID files", "No leftover files"
 
 
 def run_check() -> None:
@@ -142,17 +151,17 @@ def run_check() -> None:
 
     checks = [
         _check_sessions_dir(),
-        _check_binary("claude"),
-        _check_binary("ptyxis"),
+        _check_binary("claude", "Claude CLI"),
+        _check_binary("ptyxis", "Terminal emulator"),
         _check_window_calls_extension(),
         _check_mutter_display_config(),
         _check_stale_sessions(),
         _check_orphaned_pid_files(),
     ]
 
-    for level, message in checks:
+    for level, title, subtitle in checks:
         tag = f"[{level}]"
         # Pad tag to 6 chars for alignment: [OK]   [WARN] [FAIL]
-        print(f"{tag:<6} {message}")
+        print(f"{tag:<6} {title}: {subtitle}")
 
     print()
