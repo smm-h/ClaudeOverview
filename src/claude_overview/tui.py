@@ -335,18 +335,19 @@ class OverviewApp(App):
                         )
                         geometry_scale = monitor["scale"] if monitor else 1.0
 
-            # Update state file.
+            # Two-phase state write: keep PID until kill succeeds so we
+            # can retry if kill fails.
             now = datetime.now(timezone.utc).isoformat()
             state.status = StoredStatus.PAUSED
-            state.pid = None
             state.pause_resume.paused_at = now
             state.pause_resume.terminal = "ptyxis"
             if geometry:
                 state.pause_resume.geometry = geometry
                 state.pause_resume.geometry_scale = geometry_scale
+            # Phase 1: write PAUSED state but preserve PID.
             write_state(state)
 
-            # Kill the process: SIGTERM, wait up to 3s, then SIGKILL.
+            # Phase 2: kill the process: SIGTERM, wait up to 3s, then SIGKILL.
             try:
                 os.kill(pid, signal.SIGTERM)
                 for _ in range(30):  # 3 seconds in 100ms steps
@@ -357,6 +358,10 @@ class OverviewApp(App):
                     os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass  # Already dead
+
+            # Phase 3: PID is gone, clear it from state.
+            state.pid = None
+            write_state(state)
 
             paused += 1
 
