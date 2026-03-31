@@ -163,6 +163,9 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._split_view = Adw.NavigationSplitView(
             sidebar=sidebar_page,
             content=content_page,
+            min_sidebar_width=280,
+            max_sidebar_width=400,
+            sidebar_width_fraction=0.33,
         )
 
         # Toast overlay wraps the split view for future notifications
