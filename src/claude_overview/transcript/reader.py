@@ -39,12 +39,21 @@ def resolve_transcript_path(
         projects_dir = profile_dir / "projects"
         if not projects_dir.is_dir():
             continue
-        for project_dir in projects_dir.iterdir():
-            if not project_dir.is_dir():
+        try:
+            entries = list(projects_dir.iterdir())
+        except PermissionError:
+            log.debug("Cannot list %s (permission denied), skipping", projects_dir)
+            continue
+        for project_dir in entries:
+            try:
+                if not project_dir.is_dir():
+                    continue
+                candidate = project_dir / f"{session_id}.jsonl"
+                if candidate.is_file():
+                    return candidate
+            except PermissionError:
+                log.debug("Cannot access %s (permission denied), skipping", project_dir)
                 continue
-            candidate = project_dir / f"{session_id}.jsonl"
-            if candidate.is_file():
-                return candidate
     return None
 
 
