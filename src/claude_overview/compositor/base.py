@@ -56,13 +56,21 @@ class CompositorAdapter(abc.ABC):
             return None
 
         # Find monitor with the largest overlap area.
+        # Window coordinates from GNOME window-calls are in physical pixels,
+        # while monitor rects from Mutter DisplayConfig are in logical pixels.
+        # Normalize window coords to each monitor's logical space before comparing.
         best = None
         best_area = 0
         for m in monitors:
-            ox = max(x, m["x"])
-            oy = max(y, m["y"])
-            ox2 = min(x + width, m["x"] + m["width"])
-            oy2 = min(y + height, m["y"] + m["height"])
+            scale = m.get("scale", 1.0)
+            lx = x / scale
+            ly = y / scale
+            lw = width / scale
+            lh = height / scale
+            ox = max(lx, m["x"])
+            oy = max(ly, m["y"])
+            ox2 = min(lx + lw, m["x"] + m["width"])
+            oy2 = min(ly + lh, m["y"] + m["height"])
             overlap = max(0, ox2 - ox) * max(0, oy2 - oy)
             if overlap > best_area:
                 best_area = overlap
