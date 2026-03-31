@@ -157,7 +157,7 @@ class GnomeCompositor(CompositorAdapter):
                 })
 
             return result_monitors
-        except (DBusError, GLib.Error, TimeoutError, AttributeError, KeyError, IndexError, TypeError) as exc:
+        except (DBusError, GLib.Error, TimeoutError, AttributeError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
             log.warning("Failed to get monitor info: %s", exc)
             return []
 
