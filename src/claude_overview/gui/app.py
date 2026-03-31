@@ -75,6 +75,11 @@ class OverviewWindow(Adw.ApplicationWindow):
         # is running in a background thread.
         self._action_in_flight: bool = False
 
+        # Selection mode state: when True, rows show checkboxes for
+        # multi-select and the content pane shows a bulk action bar.
+        self._selection_mode: bool = False
+        self._checked_ids: set[str] = set()
+
         self._build_ui()
 
     # -- UI construction ------------------------------------------------------
@@ -94,6 +99,14 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._ended_btn.set_tooltip_text("Show ended sessions")
         self._ended_btn.connect("toggled", self._on_ended_toggled)
         sidebar_header.pack_end(self._ended_btn)
+
+        # -- Selection mode toggle button (GNOME-style multi-select)
+        self._selection_mode_btn = Gtk.ToggleButton(
+            icon_name="object-select-symbolic",
+        )
+        self._selection_mode_btn.set_tooltip_text("Selection mode")
+        self._selection_mode_btn.connect("toggled", self._on_selection_mode_toggled)
+        sidebar_header.pack_end(self._selection_mode_btn)
 
         # -- Phase 1.6: Search entry (always visible in sidebar)
         self._search_entry = Gtk.SearchEntry()
@@ -222,6 +235,28 @@ class OverviewWindow(Adw.ApplicationWindow):
         about_action.connect("activate", self._on_about)
         self.add_action(about_action)
 
+        # -- Selection mode actions: select-all, exit-selection-mode
+        select_all_action = Gio.SimpleAction(name="select-all")
+        select_all_action.connect("activate", self._on_select_all)
+        self.add_action(select_all_action)
+
+        exit_selection_action = Gio.SimpleAction(name="exit-selection-mode")
+        exit_selection_action.connect("activate", self._on_exit_selection_mode)
+        self.add_action(exit_selection_action)
+
+        # -- Bulk menu actions (Feature B): pause-all, resume-all, delete-ended
+        pause_all_action = Gio.SimpleAction(name="pause-all")
+        pause_all_action.connect("activate", self._on_pause_all)
+        self.add_action(pause_all_action)
+
+        resume_all_action = Gio.SimpleAction(name="resume-all")
+        resume_all_action.connect("activate", self._on_resume_all)
+        self.add_action(resume_all_action)
+
+        delete_ended_action = Gio.SimpleAction(name="delete-ended")
+        delete_ended_action.connect("activate", self._on_delete_ended)
+        self.add_action(delete_ended_action)
+
         # Phase 3: right-click context menu on session list rows.
         self._setup_context_menu()
 
@@ -239,9 +274,21 @@ class OverviewWindow(Adw.ApplicationWindow):
     def _build_primary_menu(self) -> Gio.Menu:
         """Build the hamburger menu model for the content header bar."""
         menu = Gio.Menu()
-        menu.append("Keyboard Shortcuts", "win.show-help-overlay")
-        menu.append("Check Environment", "win.check-env")
-        menu.append("About", "win.about")
+
+        # Bulk actions section.
+        bulk_section = Gio.Menu()
+        bulk_section.append("Pause All Running", "win.pause-all")
+        bulk_section.append("Resume All Paused", "win.resume-all")
+        bulk_section.append("Delete All Ended", "win.delete-ended")
+        menu.append_section(None, bulk_section)
+
+        # General section.
+        general_section = Gio.Menu()
+        general_section.append("Keyboard Shortcuts", "win.show-help-overlay")
+        general_section.append("Check Environment", "win.check-env")
+        general_section.append("About", "win.about")
+        menu.append_section(None, general_section)
+
         return menu
 
     def _on_show_shortcuts(
@@ -255,6 +302,8 @@ class OverviewWindow(Adw.ApplicationWindow):
         for title, accel in [
             ("New session", "<Control>n"),
             ("Search sessions", "<Control>f"),
+            ("Select all", "<Control>a"),
+            ("Exit selection mode", "Escape"),
             ("Keyboard shortcuts", "<Control>question"),
             ("Quit", "<Control>q"),
         ]:
@@ -369,6 +418,360 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    # -- Selection mode ---------------------------------------------------------
+
+    def _on_selection_mode_toggled(self, btn: Gtk.ToggleButton) -> None:
+        """Enter or exit selection mode when the toggle button changes."""
+        if btn.get_active():
+            self._selection_mode = True
+            self._rebuild_list()
+            self._show_bulk_action_bar()
+        else:
+            self._selection_mode = False
+            self._checked_ids.clear()
+            self._rebuild_list()
+            # Restore content pane to normal state.
+            self._content_toolbar.set_content(self._empty_status)
+
+    def _exit_selection_mode(self) -> None:
+        """Programmatically leave selection mode (after bulk action, Escape)."""
+        self._selection_mode = False
+        self._checked_ids.clear()
+        # Block the toggled signal to prevent the handler from firing and
+        # causing a double rebuild when we programmatically deactivate.
+        self._selection_mode_btn.handler_block_by_func(self._on_selection_mode_toggled)
+        self._selection_mode_btn.set_active(False)
+        self._selection_mode_btn.handler_unblock_by_func(self._on_selection_mode_toggled)
+        self._rebuild_list()
+        self._content_toolbar.set_content(self._empty_status)
+
+    def _on_exit_selection_mode(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Escape key handler: exit selection mode."""
+        if self._selection_mode:
+            self._exit_selection_mode()
+
+    def _on_select_all(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Ctrl+A handler: select all visible sessions."""
+        if self._search_entry.has_focus():
+            return  # let Ctrl+A select text in search entry
+        if not self._selection_mode:
+            # Enter selection mode first.
+            self._selection_mode_btn.set_active(True)
+
+        # Add all visible (non-filtered) row IDs to _checked_ids.
+        idx = 0
+        while (row := self._session_list.get_row_at_index(idx)) is not None:
+            if self._filter_func(row):
+                row_dict = row._session_row  # type: ignore[union-attr]
+                self._checked_ids.add(row_dict["id"])
+            idx += 1
+
+        # Refresh checkboxes and bulk action bar.
+        self._sync_all_checkboxes()
+        self._update_bulk_action_bar()
+
+    def _on_row_checkbox_toggled(
+        self, check: Gtk.CheckButton, session_id: str
+    ) -> None:
+        """Handle direct checkbox toggle (keyboard / accessibility)."""
+        if check.get_active():
+            self._checked_ids.add(session_id)
+        else:
+            self._checked_ids.discard(session_id)
+        self._update_bulk_action_bar()
+
+    def _sync_row_checkbox(self, row: Gtk.ListBoxRow) -> None:
+        """Update the checkbox on a single row to match _checked_ids."""
+        action_row = row.get_child() if not isinstance(row, Adw.ActionRow) else row
+        if not isinstance(action_row, Adw.ActionRow):
+            return
+        check = getattr(action_row, "_selection_check", None)
+        if check is None:
+            return
+        row_dict = action_row._session_row  # type: ignore[attr-defined]
+        sid = row_dict["id"]
+        # Block signal to avoid re-entrant toggled handler.
+        check.handler_block_by_func(self._on_row_checkbox_toggled)
+        check.set_active(sid in self._checked_ids)
+        check.handler_unblock_by_func(self._on_row_checkbox_toggled)
+
+    def _sync_all_checkboxes(self) -> None:
+        """Sync every visible row's checkbox with _checked_ids."""
+        idx = 0
+        while (row := self._session_list.get_row_at_index(idx)) is not None:
+            self._sync_row_checkbox(row)
+            idx += 1
+
+    # -- Bulk action bar (content pane in selection mode) --------------------
+
+    def _show_bulk_action_bar(self) -> None:
+        """Replace the content pane with the bulk action widget."""
+        self._bulk_action_bar = self._build_bulk_action_bar()
+        self._content_toolbar.set_content(self._bulk_action_bar)
+
+    def _build_bulk_action_bar(self) -> Gtk.Box:
+        """Build the bulk action bar: count label + action buttons."""
+        box = Gtk.Box(
+            orientation=Gtk.Orientation.VERTICAL,
+            spacing=12,
+            halign=Gtk.Align.CENTER,
+            valign=Gtk.Align.CENTER,
+            hexpand=True,
+            vexpand=True,
+        )
+
+        # Count label.
+        self._bulk_count_label = Gtk.Label()
+        self._bulk_count_label.add_css_class("title-2")
+        box.append(self._bulk_count_label)
+
+        # Button row.
+        btn_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            halign=Gtk.Align.CENTER,
+        )
+
+        self._bulk_pause_btn = Gtk.Button(label="Pause")
+        self._bulk_pause_btn.add_css_class("suggested-action")
+        self._bulk_pause_btn.connect("clicked", self._on_bulk_pause)
+        btn_box.append(self._bulk_pause_btn)
+
+        self._bulk_resume_btn = Gtk.Button(label="Resume")
+        self._bulk_resume_btn.add_css_class("suggested-action")
+        self._bulk_resume_btn.connect("clicked", self._on_bulk_resume)
+        btn_box.append(self._bulk_resume_btn)
+
+        self._bulk_delete_btn = Gtk.Button(label="Delete")
+        self._bulk_delete_btn.add_css_class("destructive-action")
+        self._bulk_delete_btn.connect("clicked", self._on_bulk_delete)
+        btn_box.append(self._bulk_delete_btn)
+
+        box.append(btn_box)
+
+        # Select All / Select None row.
+        sel_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            halign=Gtk.Align.CENTER,
+        )
+
+        select_all_btn = Gtk.Button(label="Select All")
+        select_all_btn.connect("clicked", lambda _: self._on_select_all(None, None))
+        sel_box.append(select_all_btn)
+
+        select_none_btn = Gtk.Button(label="Select None")
+        select_none_btn.connect("clicked", self._on_select_none)
+        sel_box.append(select_none_btn)
+
+        box.append(sel_box)
+
+        self._update_bulk_action_bar()
+        return box
+
+    def _update_bulk_action_bar(self) -> None:
+        """Refresh the bulk action bar count and button sensitivity."""
+        if not hasattr(self, "_bulk_count_label"):
+            return
+
+        # Prune checked IDs that no longer exist in the current row set
+        # (e.g. sessions deleted or disappeared between refreshes).
+        current_ids = {r["id"] for r in self._all_rows}
+        self._checked_ids &= current_ids
+
+        n = len(self._checked_ids)
+        self._bulk_count_label.set_label(
+            f"{n} session{'s' if n != 1 else ''} selected"
+        )
+
+        # Determine which statuses the checked sessions have.
+        checked_rows = [
+            r for r in self._all_rows if r["id"] in self._checked_ids
+        ]
+        has_running = any(
+            r["status"] is EffectiveStatus.RUNNING for r in checked_rows
+        )
+        has_paused = any(
+            r["status"] in (EffectiveStatus.PAUSED, EffectiveStatus.STALE)
+            for r in checked_rows
+        )
+
+        self._bulk_pause_btn.set_sensitive(has_running)
+        self._bulk_resume_btn.set_sensitive(has_paused)
+        self._bulk_delete_btn.set_sensitive(n > 0)
+
+    def _on_select_none(self, _btn: Gtk.Button) -> None:
+        """Clear all checked sessions."""
+        self._checked_ids.clear()
+        self._sync_all_checkboxes()
+        self._update_bulk_action_bar()
+
+    def _on_bulk_pause(self, _btn: Gtk.Button) -> None:
+        """Pause all checked sessions that are RUNNING."""
+        ids = {
+            r["id"]
+            for r in self._all_rows
+            if r["id"] in self._checked_ids
+            and r["status"] is EffectiveStatus.RUNNING
+        }
+        if not ids:
+            self._show_toast("No running sessions selected.")
+            return
+        self._exit_selection_mode()
+        self._run_action_in_background(gui_actions.pause_sessions, ids)
+
+    def _on_bulk_resume(self, _btn: Gtk.Button) -> None:
+        """Resume all checked sessions that are PAUSED or STALE."""
+        ids = {
+            r["id"]
+            for r in self._all_rows
+            if r["id"] in self._checked_ids
+            and r["status"] in (EffectiveStatus.PAUSED, EffectiveStatus.STALE)
+        }
+        if not ids:
+            self._show_toast("No paused sessions selected.")
+            return
+        self._exit_selection_mode()
+        self._run_action_in_background(gui_actions.resume_sessions, ids)
+
+    def _on_bulk_delete(self, _btn: Gtk.Button) -> None:
+        """Delete all checked sessions (with confirmation)."""
+        ids = {
+            r["id"]
+            for r in self._all_rows
+            if r["id"] in self._checked_ids
+        }
+        if not ids:
+            self._show_toast("No sessions selected.")
+            return
+        n = len(ids)
+        dialog = Adw.AlertDialog(
+            heading="Delete Sessions?",
+            body=f"Delete {n} session{'s' if n != 1 else ''}? Running sessions will be killed.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog._bulk_delete_ids = ids  # type: ignore[attr-defined]
+        dialog.choose(self, None, self._on_bulk_delete_response)
+
+    def _on_bulk_delete_response(
+        self, dialog: Adw.AlertDialog, result: Gio.AsyncResult
+    ) -> None:
+        """Handle the bulk delete confirmation dialog response."""
+        response = dialog.choose_finish(result)
+        if response == "delete":
+            ids = dialog._bulk_delete_ids  # type: ignore[attr-defined]
+            self._exit_selection_mode()
+            self._run_action_in_background(gui_actions.delete_sessions, ids)
+
+    # -- Bulk menu actions (Feature B) --------------------------------------
+
+    def _on_pause_all(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Pause all running sessions (kebab menu action)."""
+        ids = {
+            r["id"]
+            for r in self._all_rows
+            if r["status"] is EffectiveStatus.RUNNING
+        }
+        if not ids:
+            self._show_toast("No running sessions.")
+            return
+        n = len(ids)
+        dialog = Adw.AlertDialog(
+            heading="Pause All Running?",
+            body=f"Pause {n} running session{'s' if n != 1 else ''}?",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("pause", "Pause")
+        dialog.set_response_appearance("pause", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog._bulk_ids = ids  # type: ignore[attr-defined]
+        dialog.choose(self, None, self._on_pause_all_response)
+
+    def _on_pause_all_response(
+        self, dialog: Adw.AlertDialog, result: Gio.AsyncResult
+    ) -> None:
+        response = dialog.choose_finish(result)
+        if response == "pause":
+            ids = dialog._bulk_ids  # type: ignore[attr-defined]
+            self._run_action_in_background(gui_actions.pause_sessions, ids)
+
+    def _on_resume_all(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Resume all paused sessions (kebab menu action)."""
+        ids = {
+            r["id"]
+            for r in self._all_rows
+            if r["status"] in (EffectiveStatus.PAUSED, EffectiveStatus.STALE)
+        }
+        if not ids:
+            self._show_toast("No paused sessions.")
+            return
+        n = len(ids)
+        dialog = Adw.AlertDialog(
+            heading="Resume All Paused?",
+            body=f"Resume {n} paused session{'s' if n != 1 else ''}?",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("resume", "Resume")
+        dialog.set_response_appearance("resume", Adw.ResponseAppearance.SUGGESTED)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog._bulk_ids = ids  # type: ignore[attr-defined]
+        dialog.choose(self, None, self._on_resume_all_response)
+
+    def _on_resume_all_response(
+        self, dialog: Adw.AlertDialog, result: Gio.AsyncResult
+    ) -> None:
+        response = dialog.choose_finish(result)
+        if response == "resume":
+            ids = dialog._bulk_ids  # type: ignore[attr-defined]
+            self._run_action_in_background(gui_actions.resume_sessions, ids)
+
+    def _on_delete_ended(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Delete all ended sessions (kebab menu action)."""
+        ids = {
+            r["id"]
+            for r in self._all_rows
+            if r["status"] is EffectiveStatus.ENDED
+        }
+        if not ids:
+            self._show_toast("No ended sessions.")
+            return
+        n = len(ids)
+        dialog = Adw.AlertDialog(
+            heading="Delete All Ended?",
+            body=f"Delete {n} ended session{'s' if n != 1 else ''}?",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        dialog._bulk_ids = ids  # type: ignore[attr-defined]
+        dialog.choose(self, None, self._on_delete_ended_response)
+
+    def _on_delete_ended_response(
+        self, dialog: Adw.AlertDialog, result: Gio.AsyncResult
+    ) -> None:
+        response = dialog.choose_finish(result)
+        if response == "delete":
+            ids = dialog._bulk_ids  # type: ignore[attr-defined]
+            self._run_action_in_background(gui_actions.delete_sessions, ids)
+
     # -- Phase 1.6: Search action callback ------------------------------------
 
     def _on_focus_search(
@@ -405,6 +808,20 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Skip when _restore_selection is driving the select_row call --
         # it will call show_session itself after the signal returns.
         if self._restoring_selection:
+            return
+
+        # In selection mode, toggle the row's checkbox instead of
+        # showing the detail panel.
+        if self._selection_mode and row is not None:
+            row_dict = row._session_row  # type: ignore[union-attr]
+            sid = row_dict["id"]
+            if sid in self._checked_ids:
+                self._checked_ids.discard(sid)
+            else:
+                self._checked_ids.add(sid)
+            # Update the checkbox widget on this row.
+            self._sync_row_checkbox(row)
+            self._update_bulk_action_bar()
             return
 
         if row is None:
@@ -819,6 +1236,22 @@ class OverviewWindow(Adw.ApplicationWindow):
             # Stash the row dict for filter/selection handling.
             action_row._session_row = row_dict  # type: ignore[attr-defined]
 
+            # In selection mode, prepend a checkbox before the status icon.
+            if self._selection_mode:
+                check = Gtk.CheckButton()
+                check.set_active(row_dict["id"] in self._checked_ids)
+                # Connect toggled to update _checked_ids directly (for
+                # accessibility / keyboard toggle on the checkbox itself).
+                check.connect(
+                    "toggled",
+                    self._on_row_checkbox_toggled,
+                    row_dict["id"],
+                )
+                action_row.add_prefix(check)
+                # Stash the checkbox on the row for easy access in
+                # _sync_row_checkbox (avoids fragile widget tree walking).
+                action_row._selection_check = check  # type: ignore[attr-defined]
+
             # -- Phase 1.4: status icon prefix
             action_row.add_prefix(status_icon(row_dict["status"]))
 
@@ -862,6 +1295,15 @@ class OverviewWindow(Adw.ApplicationWindow):
         # All rows are back -- drop the guard so _restore_selection's
         # select_row call (and its own guard) works normally.
         self._restoring_selection = False
+
+        # In selection mode, keep the bulk action bar visible and refresh it
+        # (timer rebuilds must not clobber the content pane).
+        if self._selection_mode:
+            if hasattr(self, '_bulk_action_bar') and self._content_toolbar.get_content() is self._bulk_action_bar:
+                self._update_bulk_action_bar()
+            else:
+                self._show_bulk_action_bar()
+            return
 
         # Preserve selection: re-select the previously selected session if
         # it still exists in the list; otherwise clear the detail panel.
@@ -964,6 +1406,10 @@ class OverviewApp(Adw.Application):
 
         # Phase 7: Ctrl+? to open keyboard shortcuts dialog.
         self.set_accels_for_action("win.show-help-overlay", ["<Control>question"])
+
+        # Selection mode: Ctrl+A to select all, Escape to exit.
+        self.set_accels_for_action("win.select-all", ["<Control>a"])
+        self.set_accels_for_action("win.exit-selection-mode", ["Escape"])
 
         win.present()
 
