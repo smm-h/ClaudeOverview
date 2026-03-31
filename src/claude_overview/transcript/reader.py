@@ -90,10 +90,20 @@ class TranscriptReader:
                 with open(self.path, "rb") as f:
                     f.seek(skip)
                     raw = f.read()
-                # Drop partial first line
+                # Drop partial first line.  If no newline exists in the
+                # chunk the entire 10MB is a slice of one huge JSONL line
+                # and contains no complete parseable records.
                 nl = raw.find(b"\n")
                 if nl != -1:
                     raw = raw[nl + 1 :]
+                else:
+                    raw = b""
+                    log.warning(
+                        "Tail-loaded chunk of %s has no newline -- "
+                        "entire chunk is a partial JSONL line, "
+                        "returning 0 messages",
+                        self.path,
+                    )
                 self._truncated = True
                 self._skipped_bytes = skip
                 log.info(
