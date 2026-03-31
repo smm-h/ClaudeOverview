@@ -502,6 +502,8 @@ class OverviewApp(App):
                         mon_y = int(target_monitor["y"])
                         mon_w = int(target_monitor["width"])
                         mon_h = int(target_monitor["height"])
+                        target_w = min(target_w, mon_w)
+                        target_h = min(target_h, mon_h)
                         target_x = max(mon_x, min(target_x, mon_x + mon_w - target_w))
                         target_y = max(mon_y, min(target_y, mon_y + mon_h - target_h))
 
@@ -523,20 +525,32 @@ class OverviewApp(App):
         def on_result(result: dict | None) -> None:
             if result is None:
                 return
-            from claude_overview.launch import launch_session
-
-            try:
-                sid = launch_session(
-                    cwd=Path(result["cwd"]),
-                    profile=result.get("profile"),
-                    flags=result.get("flags"),
-                )
-                self.set_status(f"Launched session {sid[:8]}")
-                self.action_refresh_table()
-            except Exception as exc:
-                self.set_status(f"Launch failed: {exc}")
+            self._do_launch_session(
+                cwd=Path(result["cwd"]),
+                profile=result.get("profile"),
+                flags=result.get("flags"),
+            )
 
         self.push_screen(NewSessionPrompt(), callback=on_result)
+
+    @work(thread=True, exclusive=True)
+    def _do_launch_session(
+        self,
+        cwd: Path,
+        profile: str | None,
+        flags: str | None,
+    ) -> None:
+        """Background worker: launch a new Claude session off the main thread."""
+        from claude_overview.launch import launch_session
+
+        self.call_from_thread(self.set_status, "Launching session...")
+        try:
+            sid = launch_session(cwd=cwd, profile=profile, flags=flags)
+            self.call_from_thread(self.set_status, f"Launched session {sid[:8]}")
+        except Exception as exc:
+            self.call_from_thread(self.set_status, f"Launch failed: {exc}")
+            return
+        self.call_from_thread(self.action_refresh_table)
 
     def action_focus_window(self) -> None:
         """Focus/raise the terminal window for the session under the cursor."""
