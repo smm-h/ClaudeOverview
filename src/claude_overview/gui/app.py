@@ -17,7 +17,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
 
-from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from claude_overview.gui import actions as gui_actions  # noqa: E402
 from claude_overview.gui.common import relative_age, status_icon  # noqa: E402
@@ -58,6 +58,10 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._refresh_in_flight: bool = False
         self._orphan_scan_in_flight: bool = False
 
+        # True until the first managed scan completes; triggers an immediate
+        # orphan scan at startup instead of waiting for the 30-second timer.
+        self._initial_managed_scan_pending: bool = True
+
         # Track the currently selected session ID for selection preservation.
         self._selected_session_id: str | None = None
 
@@ -76,7 +80,7 @@ class OverviewWindow(Adw.ApplicationWindow):
     # -- UI construction ------------------------------------------------------
 
     def _build_ui(self) -> None:
-        # Sidebar: header with "+" button, search toggle, ended toggle
+        # Sidebar: header with "+" button and ended toggle
         sidebar_header = Adw.HeaderBar()
         sidebar_header.set_title_widget(Gtk.Label(label="Sessions"))
 
@@ -91,25 +95,13 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._ended_btn.connect("toggled", self._on_ended_toggled)
         sidebar_header.pack_end(self._ended_btn)
 
-        # -- Phase 1.6: Search toggle button
-        self._search_btn = Gtk.ToggleButton(icon_name="system-search-symbolic")
-        self._search_btn.set_tooltip_text("Search sessions")
-        sidebar_header.pack_end(self._search_btn)
-
-        # -- Phase 1.6: Search bar + entry
+        # -- Phase 1.6: Search entry (always visible in sidebar)
         self._search_entry = Gtk.SearchEntry()
         self._search_entry.set_hexpand(True)
-        self._search_bar = Gtk.SearchBar()
-        self._search_bar.set_child(self._search_entry)
-        self._search_bar.connect_entry(self._search_entry)
+        self._search_entry.set_margin_start(6)
+        self._search_entry.set_margin_end(6)
+        self._search_entry.set_margin_top(6)
         self._search_entry.connect("search-changed", self._on_search_changed)
-        # Bidirectional binding between toggle button and search bar mode.
-        self._search_btn.bind_property(
-            "active",
-            self._search_bar,
-            "search-mode-enabled",
-            GObject.BindingFlags.BIDIRECTIONAL,
-        )
 
         # Session list box
         self._session_list = Gtk.ListBox()
@@ -122,9 +114,9 @@ class OverviewWindow(Adw.ApplicationWindow):
         )
         sidebar_scroll.set_child(self._session_list)
 
-        # Use a vertical box to stack search bar above the scroll window.
+        # Use a vertical box to stack search entry above the scroll window.
         sidebar_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
-        sidebar_content.append(self._search_bar)
+        sidebar_content.append(self._search_entry)
         sidebar_content.append(sidebar_scroll)
 
         sidebar_toolbar = Adw.ToolbarView()
@@ -184,13 +176,10 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         self.set_content(self._toast_overlay)
 
-        # Typing anywhere in the window activates the search bar.
-        self._search_bar.set_key_capture_widget(self)
-
-        # -- Phase 1.6: Ctrl+F keyboard shortcut for search toggle
-        toggle_search_action = Gio.SimpleAction(name="toggle-search")
-        toggle_search_action.connect("activate", self._on_toggle_search)
-        self.add_action(toggle_search_action)
+        # -- Phase 1.6: Ctrl+F keyboard shortcut to focus search entry
+        focus_search_action = Gio.SimpleAction(name="toggle-search")
+        focus_search_action.connect("activate", self._on_focus_search)
+        self.add_action(focus_search_action)
 
         # M4: Empty-state placeholder shown when list has no visible rows.
         placeholder = Adw.StatusPage(
@@ -365,11 +354,11 @@ class OverviewWindow(Adw.ApplicationWindow):
 
     # -- Phase 1.6: Search action callback ------------------------------------
 
-    def _on_toggle_search(
+    def _on_focus_search(
         self, _action: Gio.SimpleAction, _param: GLib.Variant | None
     ) -> None:
-        """Toggle the search bar open/closed via Ctrl+F."""
-        self._search_btn.set_active(not self._search_btn.get_active())
+        """Focus the search entry via Ctrl+F."""
+        self._search_entry.grab_focus()
 
     # -- Phase 4: New session dialog -------------------------------------------
 
@@ -481,9 +470,9 @@ class OverviewWindow(Adw.ApplicationWindow):
         Non-modifier shortcuts (f, Delete) are suppressed while the search
         bar is active to avoid interfering with text entry.
         """
-        # Suppress unmodified-key shortcuts when search is active.
+        # Suppress unmodified-key shortcuts when the search entry has focus.
         unmodified = {"focus-session", "delete-session"}
-        if action_name in unmodified and self._search_bar.get_search_mode():
+        if action_name in unmodified and self._search_entry.has_focus():
             return
 
         row_dict = self._get_selected_row_dict()
@@ -709,19 +698,45 @@ class OverviewWindow(Adw.ApplicationWindow):
         threading.Thread(target=_discover, daemon=True).start()
 
     def _on_orphans_discovered(self, unmanaged_rows: list[dict]) -> bool:
-        """Merge newly-discovered unmanaged rows into the session list.
+        """Auto-adopt newly-discovered unmanaged sessions.
 
-        Replaces any existing UNMANAGED rows, re-sorts, and rebuilds.
+        Instead of showing unmanaged rows in the sidebar and waiting for
+        manual adoption, each orphan is adopted immediately in a background
+        thread.  The adopted sessions will appear as managed on the next
+        5-second managed refresh cycle.
+
         Returns False so GLib.idle_add does not reschedule.
         """
         self._orphan_scan_in_flight = False
-        # Strip old unmanaged rows and append new ones.
-        managed = [
-            r for r in self._all_rows if r["status"] is not EffectiveStatus.UNMANAGED
-        ]
-        self._all_rows = managed + unmanaged_rows
-        _sort_rows(self._all_rows)
-        self._rebuild_list()
+
+        if not unmanaged_rows:
+            return False
+
+        # Adopt every discovered orphan in a single background thread.
+        def _adopt_all() -> None:
+            adopted = 0
+            for row_dict in unmanaged_rows:
+                try:
+                    gui_actions.adopt_session(row_dict, lambda _msg: None)
+                    adopted += 1
+                except Exception:
+                    log.exception(
+                        "Auto-adopt failed for session %s",
+                        row_dict.get("id", "?")[:8],
+                    )
+            if adopted:
+                GLib.idle_add(self._on_auto_adopt_done, adopted)
+
+        threading.Thread(target=_adopt_all, daemon=True).start()
+        return False
+
+    def _on_auto_adopt_done(self, count: int) -> bool:
+        """Refresh the managed list after auto-adopting orphan sessions.
+
+        Returns False so GLib.idle_add does not reschedule.
+        """
+        log.info("Auto-adopted %d orphan session(s)", count)
+        self._populate_sessions()
         return False
 
     # -- Session discovery (runs in background thread) -------------------------
@@ -761,6 +776,14 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._all_rows = rows + unmanaged
         _sort_rows(self._all_rows)
         self._rebuild_list()
+
+        # On the first managed scan completion, kick off an immediate orphan
+        # scan so unmanaged sessions appear right away instead of waiting
+        # for the 30-second timer tick.
+        if self._initial_managed_scan_pending:
+            self._initial_managed_scan_pending = False
+            self._scan_orphans()
+
         return False  # do not reschedule
 
     # -- List rebuilding (shared by discovery + orphan callbacks) ---------------
@@ -909,7 +932,7 @@ class OverviewApp(Adw.Application):
         self.add_action(quit_action)
         self.set_accels_for_action("app.quit", ["<Control>q"])
 
-        # Register Ctrl+F accelerator for the search toggle action.
+        # Register Ctrl+F accelerator to focus the search entry.
         self.set_accels_for_action("win.toggle-search", ["<Control>f"])
 
         # Phase 4: Ctrl+N for new session.
