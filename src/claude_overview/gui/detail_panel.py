@@ -4,6 +4,9 @@ Shows a scrollable layout of AdwPreferencesGroup sections populated
 from a session row dict and its on-disk SessionState (for managed sessions).
 Includes an action bar with Pause/Resume/Focus/Delete buttons that are
 contextually enabled/disabled based on session status.
+
+Editable fields (External Links, Notes, Tags) auto-save with a 500ms
+debounce after the last keystroke.
 """
 
 from __future__ import annotations
@@ -16,11 +19,11 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, Gtk  # noqa: E402
+from gi.repository import Adw, GLib, Gtk  # noqa: E402
 
 from claude_overview.gui.common import _STATUS_STYLE, relative_age  # noqa: E402
 from claude_overview.state.schema import EffectiveStatus, SessionState  # noqa: E402
-from claude_overview.state.store import read_state  # noqa: E402
+from claude_overview.state.store import read_state, write_state  # noqa: E402
 
 
 class DetailPanel(Gtk.ScrolledWindow):
@@ -48,6 +51,19 @@ class DetailPanel(Gtk.ScrolledWindow):
         self._on_action: Callable[[str, dict], None] | None = None
         # Currently displayed row dict, needed by action button handlers.
         self._current_row_dict: dict | None = None
+
+        # Debounce timer for auto-save (0 = no pending save).
+        self._save_timer_id: int = 0
+        # Guard flag: when True, widget value changes are from show_session()
+        # population, not user edits, so we skip scheduling saves.
+        self._populating: bool = False
+
+        # Editable widget references (created once, reused across show_session).
+        self._linear_id_entry: Adw.EntryRow | None = None
+        self._linear_url_entry: Adw.EntryRow | None = None
+        self._pr_url_entry: Adw.EntryRow | None = None
+        self._notes_textview: Gtk.TextView | None = None
+        self._tags_entry: Adw.EntryRow | None = None
 
         # -- Action bar: Pause | Resume | Focus | Delete -----------------------
         self._action_box = Gtk.Box(
@@ -77,9 +93,15 @@ class DetailPanel(Gtk.ScrolledWindow):
         self._adopt_btn.add_css_class("flat")
         self._adopt_btn.connect("clicked", self._on_btn_clicked, "adopt")
 
+        self._log_btn = Gtk.Button(label="Log", icon_name="document-open-symbolic")
+        self._log_btn.add_css_class("flat")
+        self._log_btn.set_tooltip_text("View session transcript")
+        self._log_btn.connect("clicked", self._on_btn_clicked, "log")
+
         self._action_box.append(self._pause_btn)
         self._action_box.append(self._resume_btn)
         self._action_box.append(self._focus_btn)
+        self._action_box.append(self._log_btn)
         self._action_box.append(self._delete_btn)
         self._action_box.append(self._adopt_btn)
 
@@ -217,24 +239,29 @@ class DetailPanel(Gtk.ScrolledWindow):
                 self._add_row(launcher_group, "Command", launcher.command)
             self._content_box.append(launcher_group)
 
-        # -- Section: External Links -------------------------------------------
+        # -- Section: External Links (editable) --------------------------------
+        # Suppress save triggers while populating widgets with current values.
+        self._populating = True
+
         links = state.external_links
-        has_links = links.linear_issue_id or links.linear_issue_url or links.pr_url
-        if has_links:
-            links_group = Adw.PreferencesGroup(title="External Links")
-            if links.linear_issue_id:
-                self._add_row(links_group, "Linear ID", links.linear_issue_id)
-            if links.linear_issue_url:
-                link_row = self._add_activatable_link_row(
-                    links_group, "Linear URL", links.linear_issue_url
-                )
-                # Just add to group, already handled.
-                del link_row  # linter appeasement
-            if links.pr_url:
-                self._add_activatable_link_row(
-                    links_group, "PR URL", links.pr_url
-                )
-            self._content_box.append(links_group)
+        links_group = Adw.PreferencesGroup(title="External Links")
+
+        self._linear_id_entry = Adw.EntryRow(title="Linear ID")
+        self._linear_id_entry.set_text(links.linear_issue_id or "")
+        self._linear_id_entry.connect("changed", self._on_editable_changed)
+        links_group.add(self._linear_id_entry)
+
+        self._linear_url_entry = Adw.EntryRow(title="Linear URL")
+        self._linear_url_entry.set_text(links.linear_issue_url or "")
+        self._linear_url_entry.connect("changed", self._on_editable_changed)
+        links_group.add(self._linear_url_entry)
+
+        self._pr_url_entry = Adw.EntryRow(title="PR URL")
+        self._pr_url_entry.set_text(links.pr_url or "")
+        self._pr_url_entry.connect("changed", self._on_editable_changed)
+        links_group.add(self._pr_url_entry)
+
+        self._content_box.append(links_group)
 
         # -- Section: Claude ---------------------------------------------------
         claude = state.claude
@@ -274,34 +301,67 @@ class DetailPanel(Gtk.ScrolledWindow):
                 self._add_row(pause_group, "Scale", str(pr.geometry_scale))
             self._content_box.append(pause_group)
 
-        # -- Section: Notes ----------------------------------------------------
-        # Only show for managed sessions (state is not None is already checked).
+        # -- Section: Notes (editable) -----------------------------------------
         notes_group = Adw.PreferencesGroup(title="Notes")
-        notes_text = state.notes or "No notes"
-        notes_label = Gtk.Label(
-            label=notes_text,
-            wrap=True,
-            xalign=0,
-            margin_top=8,
-            margin_bottom=8,
-            margin_start=12,
-            margin_end=12,
-            selectable=True,
+
+        # Frame gives the TextView a subtle border that fits the Adw style.
+        frame = Gtk.Frame()
+        frame.set_margin_start(12)
+        frame.set_margin_end(12)
+        frame.set_margin_top(8)
+        frame.set_margin_bottom(8)
+
+        self._notes_textview = Gtk.TextView(
+            editable=True,
+            wrap_mode=Gtk.WrapMode.WORD_CHAR,
+            top_margin=8,
+            bottom_margin=8,
+            left_margin=8,
+            right_margin=8,
         )
-        if not state.notes:
-            notes_label.add_css_class("dim-label")
-        notes_group.add(notes_label)
+        self._notes_textview.set_size_request(-1, 80)
+        # Add the "view" CSS class for a subtle inset background.
+        self._notes_textview.add_css_class("view")
+
+        buf = self._notes_textview.get_buffer()
+        if state.notes:
+            buf.set_text(state.notes)
+        buf.connect("changed", self._on_editable_changed)
+
+        frame.set_child(self._notes_textview)
+        notes_group.add(frame)
         self._content_box.append(notes_group)
 
-        # -- Section: Tags -----------------------------------------------------
+        # -- Section: Tags (editable) ------------------------------------------
+        tags_group = Adw.PreferencesGroup(title="Tags")
+
+        self._tags_entry = Adw.EntryRow(title="Tags")
+        # Format existing tags as comma-separated key=value pairs.
         if state.tags:
-            tags_group = Adw.PreferencesGroup(title="Tags")
-            for key, value in state.tags.items():
-                self._add_row(tags_group, key, value)
-            self._content_box.append(tags_group)
+            tags_text = ", ".join(f"{k}={v}" for k, v in state.tags.items())
+            self._tags_entry.set_text(tags_text)
+        self._tags_entry.connect("changed", self._on_editable_changed)
+        tags_group.add(self._tags_entry)
+        self._content_box.append(tags_group)
+
+        # Done populating -- future changes are user edits.
+        self._populating = False
 
     def clear(self) -> None:
         """Remove all sections, returning to an empty state."""
+        # Cancel any pending debounced save.
+        if self._save_timer_id:
+            GLib.source_remove(self._save_timer_id)
+            self._save_timer_id = 0
+
+        # Drop references to editable widgets (they will be destroyed with
+        # the content box children below).
+        self._linear_id_entry = None
+        self._linear_url_entry = None
+        self._pr_url_entry = None
+        self._notes_textview = None
+        self._tags_entry = None
+
         # Unparent the action box first -- it's reused across show_session
         # calls and must not be destroyed when we clear the content box.
         if self._action_box.get_parent() is not None:
@@ -315,6 +375,71 @@ class DetailPanel(Gtk.ScrolledWindow):
         """Forward button clicks to the registered action callback."""
         if self._on_action is not None and self._current_row_dict is not None:
             self._on_action(action_name, self._current_row_dict)
+
+    # -- Editable field helpers ------------------------------------------------
+
+    def _on_editable_changed(self, _widget: Gtk.Widget) -> None:
+        """Called when any editable field changes; triggers debounced save."""
+        if not self._populating:
+            self._schedule_save()
+
+    def _schedule_save(self) -> None:
+        """Debounced save: writes after 500ms of no changes."""
+        if self._save_timer_id:
+            GLib.source_remove(self._save_timer_id)
+        self._save_timer_id = GLib.timeout_add(500, self._do_save)
+
+    def _do_save(self) -> bool:
+        """Write edited fields to disk. Returns False to not repeat."""
+        self._save_timer_id = 0
+        if self._current_row_dict is None:
+            return False
+
+        session_id = self._current_row_dict["id"]
+        state = read_state(session_id)
+        if state is None:
+            return False
+
+        # Update fields from widgets.
+        if self._linear_id_entry is not None:
+            state.external_links.linear_issue_id = (
+                self._linear_id_entry.get_text().strip() or None
+            )
+        if self._linear_url_entry is not None:
+            state.external_links.linear_issue_url = (
+                self._linear_url_entry.get_text().strip() or None
+            )
+        if self._pr_url_entry is not None:
+            state.external_links.pr_url = (
+                self._pr_url_entry.get_text().strip() or None
+            )
+        if self._notes_textview is not None:
+            state.notes = self._get_notes_text().strip() or None
+        if self._tags_entry is not None:
+            state.tags = self._parse_tags(self._tags_entry.get_text())
+
+        write_state(state)
+        return False
+
+    def _get_notes_text(self) -> str:
+        """Extract the full text from the notes TextView buffer."""
+        if self._notes_textview is None:
+            return ""
+        buf = self._notes_textview.get_buffer()
+        return buf.get_text(buf.get_start_iter(), buf.get_end_iter(), False)
+
+    @staticmethod
+    def _parse_tags(text: str) -> dict[str, str]:
+        """Parse 'key1=val1, key2=val2' into a dict."""
+        tags: dict[str, str] = {}
+        for part in text.split(","):
+            part = part.strip()
+            if "=" in part:
+                k, _, v = part.partition("=")
+                k, v = k.strip(), v.strip()
+                if k:
+                    tags[k] = v
+        return tags
 
     # -- Private helpers -------------------------------------------------------
 
@@ -355,4 +480,3 @@ class DetailPanel(Gtk.ScrolledWindow):
         parent = self.get_root()
         launcher = Gtk.UriLauncher(uri=uri)
         launcher.launch(parent, None, None)
-
