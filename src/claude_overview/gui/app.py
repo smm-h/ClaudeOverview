@@ -135,10 +135,10 @@ class OverviewWindow(Adw.ApplicationWindow):
         primary_menu = self._build_primary_menu()
         menu_btn = Gtk.MenuButton(
             icon_name="open-menu-symbolic",
-            menu_model=primary_menu,
             tooltip_text="Main menu",
             primary=True,
         )
+        menu_btn.set_menu_model(primary_menu)
         content_header.pack_end(menu_btn)
 
         self._empty_status = Adw.StatusPage(
@@ -247,37 +247,32 @@ class OverviewWindow(Adw.ApplicationWindow):
         """Open the keyboard shortcuts dialog."""
         dialog = Adw.ShortcutsDialog()
 
-        # General shortcuts group.
-        general_group = Gtk.ShortcutsGroup(title="General")
+        # General section.
+        general_section = Adw.ShortcutsSection(title="General")
         for title, accel in [
             ("New session", "<Control>n"),
             ("Search sessions", "<Control>f"),
             ("Keyboard shortcuts", "<Control>question"),
             ("Quit", "<Control>q"),
         ]:
-            general_group.append(Gtk.ShortcutsShortcut(
+            general_section.add(Adw.ShortcutsItem(
                 title=title, accelerator=accel,
             ))
 
-        # Session shortcuts group.
-        session_group = Gtk.ShortcutsGroup(title="Session")
+        # Session section.
+        session_section = Adw.ShortcutsSection(title="Session")
         for title, accel in [
             ("Pause", "<Control>s"),
             ("Resume", "<Control>o"),
             ("Focus terminal", "f"),
             ("Delete", "Delete"),
         ]:
-            session_group.append(Gtk.ShortcutsShortcut(
+            session_section.add(Adw.ShortcutsItem(
                 title=title, accelerator=accel,
             ))
 
-        section = Gtk.ShortcutsSection(
-            section_name="shortcuts", max_height=10,
-        )
-        section.append(general_group)
-        section.append(session_group)
-
-        dialog.set_child(section)
+        dialog.add(general_section)
+        dialog.add(session_section)
         dialog.present(self)
 
     def _on_about(
@@ -287,7 +282,7 @@ class OverviewWindow(Adw.ApplicationWindow):
         dialog = Adw.AboutDialog(
             application_name="Claude Overview",
             application_icon="utilities-terminal-symbolic",
-            developer_name="mhxv",
+            developer_name="SMMH",
             version="0.1.0",
             website="https://github.com/smm-h/claude-overview",
             issue_url="https://github.com/smm-h/claude-overview/issues",
@@ -319,18 +314,37 @@ class OverviewWindow(Adw.ApplicationWindow):
                 _check_stale_sessions(),
                 _check_orphaned_pid_files(),
             ]
-            lines = [f"[{level:<4}] {msg}" for level, msg in checks]
-            body = "\n".join(lines)
-            GLib.idle_add(self._show_check_env_results, body)
+            GLib.idle_add(self._show_check_env_results, checks)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _show_check_env_results(self, body: str) -> bool:
+    def _show_check_env_results(
+        self, checks: list[tuple[str, str]]
+    ) -> bool:
         """Show health check results in an alert dialog (main thread)."""
-        dialog = Adw.AlertDialog(
-            heading="Environment Check",
-            body=body,
-        )
+        # Icon name and CSS class for each check level.
+        _LEVEL_STYLE: dict[str, tuple[str, str]] = {
+            "OK": ("emblem-ok-symbolic", "success"),
+            "WARN": ("dialog-warning-symbolic", "warning"),
+            "FAIL": ("dialog-error-symbolic", "error"),
+        }
+
+        listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        listbox.add_css_class("boxed-list")
+
+        for level, msg in checks:
+            icon_name, css_class = _LEVEL_STYLE.get(
+                level, ("dialog-information-symbolic", "")
+            )
+            icon = Gtk.Image.new_from_icon_name(icon_name)
+            icon.add_css_class(css_class)
+
+            row = Adw.ActionRow(title=msg)
+            row.add_prefix(icon)
+            listbox.append(row)
+
+        dialog = Adw.AlertDialog(heading="Environment Check")
+        dialog.set_extra_child(listbox)
         dialog.add_response("close", "Close")
         dialog.set_default_response("close")
         dialog.set_close_response("close")
