@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
 import threading
 
 import gi
@@ -132,6 +133,16 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Content: header + detail panel (or empty status page)
         content_header = Adw.HeaderBar()
 
+        # Phase 7: Primary menu (hamburger) in the content header bar.
+        primary_menu = self._build_primary_menu()
+        menu_btn = Gtk.MenuButton(
+            icon_name="open-menu-symbolic",
+            menu_model=primary_menu,
+            tooltip_text="Main menu",
+            primary=True,
+        )
+        content_header.pack_end(menu_btn)
+
         self._empty_status = Adw.StatusPage(
             title="Select a session",
             icon_name="dialog-information-symbolic",
@@ -200,14 +211,151 @@ class OverviewWindow(Adw.ApplicationWindow):
         new_session_action.connect("activate", lambda *_: self._on_new_session_clicked(None))
         self.add_action(new_session_action)
 
+        # Phase 7: window actions for primary menu items.
+        shortcuts_action = Gio.SimpleAction(name="show-help-overlay")
+        shortcuts_action.connect("activate", self._on_show_shortcuts)
+        self.add_action(shortcuts_action)
+
+        check_env_action = Gio.SimpleAction(name="check-env")
+        check_env_action.connect("activate", self._on_check_env)
+        self.add_action(check_env_action)
+
+        about_action = Gio.SimpleAction(name="about")
+        about_action.connect("activate", self._on_about)
+        self.add_action(about_action)
+
         # Phase 3: right-click context menu on session list rows.
         self._setup_context_menu()
 
         self._populate_sessions()
         self._start_timers()
 
+        # Phase 7.6: check for missing binaries after startup.
+        self._check_missing_binaries()
+
         # M1: Cancel timers when the window is destroyed.
         self.connect("destroy", self._on_window_destroy)
+
+    # -- Phase 7: Primary menu and dialogs ------------------------------------
+
+    def _build_primary_menu(self) -> Gio.Menu:
+        """Build the hamburger menu model for the content header bar."""
+        menu = Gio.Menu()
+        menu.append("Keyboard Shortcuts", "win.show-help-overlay")
+        menu.append("Check Environment", "win.check-env")
+        menu.append("About", "win.about")
+        return menu
+
+    def _on_show_shortcuts(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Open the keyboard shortcuts dialog."""
+        dialog = Adw.ShortcutsDialog()
+
+        # General shortcuts group.
+        general_group = Gtk.ShortcutsGroup(title="General")
+        for title, accel in [
+            ("New session", "<Control>n"),
+            ("Search sessions", "<Control>f"),
+            ("Keyboard shortcuts", "<Control>question"),
+            ("Quit", "<Control>q"),
+        ]:
+            general_group.append(Gtk.ShortcutsShortcut(
+                title=title, accelerator=accel,
+            ))
+
+        # Session shortcuts group.
+        session_group = Gtk.ShortcutsGroup(title="Session")
+        for title, accel in [
+            ("Pause", "<Control>s"),
+            ("Resume", "<Control>o"),
+            ("Focus terminal", "f"),
+            ("Delete", "Delete"),
+        ]:
+            session_group.append(Gtk.ShortcutsShortcut(
+                title=title, accelerator=accel,
+            ))
+
+        section = Gtk.ShortcutsSection(
+            section_name="shortcuts", max_height=10,
+        )
+        section.append(general_group)
+        section.append(session_group)
+
+        dialog.set_child(section)
+        dialog.present(self)
+
+    def _on_about(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Open the About dialog."""
+        dialog = Adw.AboutDialog(
+            application_name="Claude Overview",
+            application_icon="utilities-terminal-symbolic",
+            developer_name="mhxv",
+            version="0.1.0",
+            website="https://github.com/smm-h/claude-overview",
+            issue_url="https://github.com/smm-h/claude-overview/issues",
+            license_type=Gtk.License.MIT_X11,
+        )
+        dialog.present(self)
+
+    def _on_check_env(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Run health checks in a background thread and show results."""
+
+        def _worker() -> None:
+            from claude_overview.check import (
+                _check_binary,
+                _check_mutter_display_config,
+                _check_orphaned_pid_files,
+                _check_sessions_dir,
+                _check_stale_sessions,
+                _check_window_calls_extension,
+            )
+
+            checks = [
+                _check_sessions_dir(),
+                _check_binary("claude"),
+                _check_binary("ptyxis"),
+                _check_window_calls_extension(),
+                _check_mutter_display_config(),
+                _check_stale_sessions(),
+                _check_orphaned_pid_files(),
+            ]
+            lines = [f"[{level:<4}] {msg}" for level, msg in checks]
+            body = "\n".join(lines)
+            GLib.idle_add(self._show_check_env_results, body)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_check_env_results(self, body: str) -> bool:
+        """Show health check results in an alert dialog (main thread)."""
+        dialog = Adw.AlertDialog(
+            heading="Environment Check",
+            body=body,
+        )
+        dialog.add_response("close", "Close")
+        dialog.set_default_response("close")
+        dialog.set_close_response("close")
+        dialog.choose(self, None, None)
+        return False
+
+    def _check_missing_binaries(self) -> None:
+        """Check for missing binaries in a background thread after startup."""
+
+        def _worker() -> None:
+            missing: list[str] = []
+            if shutil.which("claude") is None:
+                missing.append("claude")
+            if shutil.which("ptyxis") is None:
+                missing.append("ptyxis")
+            if missing:
+                msg = "Missing binary: " + ", ".join(missing)
+                GLib.idle_add(self._show_toast, msg)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     # -- Phase 1.6: Search action callback ------------------------------------
 
@@ -762,6 +910,9 @@ class OverviewApp(Adw.Application):
         self.set_accels_for_action("win.resume-session", ["<Control>o"])
         self.set_accels_for_action("win.delete-session", ["Delete"])
         self.set_accels_for_action("win.focus-session", ["f"])
+
+        # Phase 7: Ctrl+? to open keyboard shortcuts dialog.
+        self.set_accels_for_action("win.show-help-overlay", ["<Control>question"])
 
         win.present()
 
