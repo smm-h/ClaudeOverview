@@ -13,6 +13,7 @@ import logging
 
 from dasbus.connection import SessionMessageBus
 from dasbus.error import DBusError
+from gi.repository import GLib
 
 from claude_overview.compositor.base import CompositorAdapter
 
@@ -59,7 +60,8 @@ class GnomeCompositor(CompositorAdapter):
             try:
                 self._get_wc_proxy().List()
                 self._available = True
-            except (DBusError, Exception):
+            except (DBusError, GLib.Error, TimeoutError, AttributeError) as e:
+                log.debug("Compositor not available: %s", e)
                 self._available = False
         return self._available
 
@@ -67,7 +69,8 @@ class GnomeCompositor(CompositorAdapter):
         try:
             raw = self._get_wc_proxy().List()
             return json.loads(raw)
-        except (DBusError, Exception):
+        except (DBusError, GLib.Error, TimeoutError, AttributeError, json.JSONDecodeError) as e:
+            log.warning("Failed to list windows: %s", e)
             return []
 
     def move_resize(self, window_id: int, x: int, y: int, w: int, h: int) -> None:
@@ -154,7 +157,7 @@ class GnomeCompositor(CompositorAdapter):
                 })
 
             return result_monitors
-        except (DBusError, Exception) as exc:
+        except (DBusError, GLib.Error, TimeoutError, AttributeError, KeyError, IndexError, TypeError) as exc:
             log.warning("Failed to get monitor info: %s", exc)
             return []
 
