@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from datetime import datetime, timezone
 
 import gi
 
@@ -19,17 +18,9 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gtk  # noqa: E402
 
+from claude_overview.gui.common import _STATUS_STYLE, relative_age  # noqa: E402
 from claude_overview.state.schema import EffectiveStatus, SessionState  # noqa: E402
 from claude_overview.state.store import read_state  # noqa: E402
-
-# Map EffectiveStatus to (icon_name, css_class) -- mirrors app.py.
-_STATUS_STYLE: dict[EffectiveStatus, tuple[str, str]] = {
-    EffectiveStatus.RUNNING: ("radio-symbolic", "success"),
-    EffectiveStatus.PAUSED: ("radio-symbolic", "accent"),
-    EffectiveStatus.STALE: ("radio-symbolic", "warning"),
-    EffectiveStatus.ENDED: ("radio-symbolic", "dim-label"),
-    EffectiveStatus.UNMANAGED: ("radio-mixed-symbolic", "dim-label"),
-}
 
 
 class DetailPanel(Gtk.ScrolledWindow):
@@ -153,7 +144,7 @@ class DetailPanel(Gtk.ScrolledWindow):
 
         created_subtitle = created_at
         if created_at:
-            age = self._relative_age(created_at)
+            age = relative_age(created_at)
             if age:
                 created_subtitle = f"{created_at}  ({age})"
         self._add_row(session_group, "Created", created_subtitle or "Unknown")
@@ -365,30 +356,3 @@ class DetailPanel(Gtk.ScrolledWindow):
         launcher = Gtk.UriLauncher(uri=uri)
         launcher.launch(parent, None, None)
 
-    @staticmethod
-    def _relative_age(iso_timestamp: str) -> str:
-        """Convert an ISO 8601 timestamp to a human-readable relative age."""
-        if not iso_timestamp:
-            return ""
-        try:
-            dt = datetime.fromisoformat(iso_timestamp)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            delta = datetime.now(timezone.utc) - dt
-            seconds = int(delta.total_seconds())
-        except (ValueError, TypeError):
-            return ""
-
-        if seconds < 60:
-            return "just now"
-        minutes = seconds // 60
-        if minutes < 60:
-            return f"{minutes}m ago"
-        hours = minutes // 60
-        if hours < 24:
-            return f"{hours}h ago"
-        days = hours // 24
-        if days < 7:
-            return f"{days}d ago"
-        weeks = days // 7
-        return f"{weeks}w ago"
