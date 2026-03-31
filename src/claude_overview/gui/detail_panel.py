@@ -2,11 +2,14 @@
 
 Shows a scrollable layout of AdwPreferencesGroup sections populated
 from a session row dict and its on-disk SessionState (for managed sessions).
+Includes an action bar with Pause/Resume/Focus/Delete buttons that are
+contextually enabled/disabled based on session status.
 """
 
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 import gi
@@ -16,8 +19,8 @@ gi.require_version("Adw", "1")
 
 from gi.repository import Adw, Gtk  # noqa: E402
 
-from claude_overview.state.schema import EffectiveStatus, SessionState
-from claude_overview.state.store import read_state
+from claude_overview.state.schema import EffectiveStatus, SessionState  # noqa: E402
+from claude_overview.state.store import read_state  # noqa: E402
 
 # Map EffectiveStatus to (icon_name, css_class) -- mirrors app.py.
 _STATUS_STYLE: dict[EffectiveStatus, tuple[str, str]] = {
@@ -50,7 +53,50 @@ class DetailPanel(Gtk.ScrolledWindow):
         self._clamp.set_child(self._content_box)
         self.set_child(self._clamp)
 
+        # Action callback: (action_name, row_dict) -> None.
+        self._on_action: Callable[[str, dict], None] | None = None
+        # Currently displayed row dict, needed by action button handlers.
+        self._current_row_dict: dict | None = None
+
+        # -- Action bar: Pause | Resume | Focus | Delete -----------------------
+        self._action_box = Gtk.Box(
+            orientation=Gtk.Orientation.HORIZONTAL,
+            spacing=8,
+            margin_bottom=12,
+        )
+
+        self._pause_btn = Gtk.Button(label="Pause", icon_name="media-playback-pause-symbolic")
+        self._pause_btn.add_css_class("flat")
+        self._pause_btn.connect("clicked", self._on_btn_clicked, "pause")
+
+        self._resume_btn = Gtk.Button(label="Resume", icon_name="media-playback-start-symbolic")
+        self._resume_btn.add_css_class("flat")
+        self._resume_btn.connect("clicked", self._on_btn_clicked, "resume")
+
+        self._focus_btn = Gtk.Button(label="Focus", icon_name="find-location-symbolic")
+        self._focus_btn.add_css_class("flat")
+        self._focus_btn.connect("clicked", self._on_btn_clicked, "focus")
+
+        self._delete_btn = Gtk.Button(label="Delete", icon_name="user-trash-symbolic")
+        self._delete_btn.add_css_class("flat")
+        self._delete_btn.add_css_class("destructive-action")
+        self._delete_btn.connect("clicked", self._on_btn_clicked, "delete")
+
+        self._adopt_btn = Gtk.Button(label="Adopt", icon_name="list-add-symbolic")
+        self._adopt_btn.add_css_class("flat")
+        self._adopt_btn.connect("clicked", self._on_btn_clicked, "adopt")
+
+        self._action_box.append(self._pause_btn)
+        self._action_box.append(self._resume_btn)
+        self._action_box.append(self._focus_btn)
+        self._action_box.append(self._delete_btn)
+        self._action_box.append(self._adopt_btn)
+
     # -- Public API -----------------------------------------------------------
+
+    def set_on_action(self, callback: Callable[[str, dict], None]) -> None:
+        """Set callback for action buttons. Called with (action_name, row_dict)."""
+        self._on_action = callback
 
     def show_session(self, row_dict: dict) -> None:
         """Populate all sections from the row dict.
@@ -60,6 +106,7 @@ class DetailPanel(Gtk.ScrolledWindow):
         sessions, shows limited info derived from the row dict alone.
         """
         self.clear()
+        self._current_row_dict = row_dict
 
         session_id: str = row_dict["id"]
         status: EffectiveStatus = row_dict["status"]
@@ -74,6 +121,20 @@ class DetailPanel(Gtk.ScrolledWindow):
                 state = fresh
 
         home = os.path.expanduser("~")
+
+        # -- Action bar (contextual enable/disable) ----------------------------
+        is_managed = status is not EffectiveStatus.UNMANAGED
+        self._pause_btn.set_sensitive(status is EffectiveStatus.RUNNING)
+        self._resume_btn.set_sensitive(
+            status in (EffectiveStatus.PAUSED, EffectiveStatus.STALE),
+        )
+        self._focus_btn.set_sensitive(
+            status is EffectiveStatus.RUNNING and pid is not None,
+        )
+        self._delete_btn.set_sensitive(is_managed)
+        # Adopt is only for unmanaged sessions.
+        self._adopt_btn.set_visible(status is EffectiveStatus.UNMANAGED)
+        self._content_box.append(self._action_box)
 
         # -- Section: Session --------------------------------------------------
         session_group = Adw.PreferencesGroup(title="Session")
@@ -250,8 +311,19 @@ class DetailPanel(Gtk.ScrolledWindow):
 
     def clear(self) -> None:
         """Remove all sections, returning to an empty state."""
+        # Unparent the action box first -- it's reused across show_session
+        # calls and must not be destroyed when we clear the content box.
+        if self._action_box.get_parent() is not None:
+            self._content_box.remove(self._action_box)
         while (child := self._content_box.get_first_child()) is not None:
             self._content_box.remove(child)
+
+    # -- Action button handler -------------------------------------------------
+
+    def _on_btn_clicked(self, _button: Gtk.Button, action_name: str) -> None:
+        """Forward button clicks to the registered action callback."""
+        if self._on_action is not None and self._current_row_dict is not None:
+            self._on_action(action_name, self._current_row_dict)
 
     # -- Private helpers -------------------------------------------------------
 

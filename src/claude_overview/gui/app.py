@@ -6,6 +6,7 @@ sidebar/content split layout using AdwNavigationSplitView.
 
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from datetime import datetime, timezone
@@ -14,16 +15,20 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
 
-from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 
-from claude_overview.gui.detail_panel import DetailPanel
-from claude_overview.state.discovery import (
+from claude_overview.gui import actions as gui_actions  # noqa: E402
+from claude_overview.gui.detail_panel import DetailPanel  # noqa: E402
+from claude_overview.state.discovery import (  # noqa: E402
     _sort_rows,
     discover_managed_sessions,
     discover_unmanaged_sessions,
 )
-from claude_overview.state.schema import EffectiveStatus, SessionState
+from claude_overview.state.schema import EffectiveStatus, SessionState  # noqa: E402
+
+log = logging.getLogger(__name__)
 
 # Refresh intervals in seconds.
 _MANAGED_REFRESH_INTERVAL = 5
@@ -61,6 +66,10 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         # Track the currently selected session ID for selection preservation.
         self._selected_session_id: str | None = None
+
+        # Guard: prevent double-clicks on action buttons while an action
+        # is running in a background thread.
+        self._action_in_flight: bool = False
 
         self._build_ui()
 
@@ -181,6 +190,18 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Phase 2: connect selection to detail panel.
         self._session_list.connect("row-selected", self._on_session_selected)
 
+        # Phase 3: wire action buttons in the detail panel.
+        self._detail_panel.set_on_action(self._on_detail_action)
+
+        # Phase 3: keyboard shortcut actions for session operations.
+        for action_name in ("pause-session", "resume-session", "delete-session", "focus-session"):
+            action = Gio.SimpleAction(name=action_name)
+            action.connect("activate", self._on_shortcut_action, action_name)
+            self.add_action(action)
+
+        # Phase 3: right-click context menu on session list rows.
+        self._setup_context_menu()
+
         self._populate_sessions()
         self._start_timers()
 
@@ -223,6 +244,236 @@ class OverviewWindow(Adw.ApplicationWindow):
         if self._orphan_timer_id:
             GLib.source_remove(self._orphan_timer_id)
             self._orphan_timer_id = 0
+
+    # -- Phase 3: Session actions (pause, resume, focus, delete, adopt) -------
+
+    def _on_detail_action(self, action: str, row_dict: dict) -> None:
+        """Handle action button clicks from the detail panel."""
+        if action == "delete":
+            self._confirm_and_delete(row_dict)
+        elif action == "adopt":
+            self._run_action_in_background(
+                gui_actions.adopt_session, row_dict,
+            )
+        elif action == "pause":
+            self._run_action_in_background(
+                gui_actions.pause_sessions, {row_dict["id"]},
+            )
+        elif action == "resume":
+            self._run_action_in_background(
+                gui_actions.resume_sessions, {row_dict["id"]},
+            )
+        elif action == "focus":
+            pid = row_dict.get("pid")
+            if pid is None:
+                self._show_toast("Focus: no PID available.")
+                return
+            self._run_action_in_background(
+                gui_actions.focus_session, row_dict["id"], pid,
+            )
+
+    def _on_shortcut_action(
+        self,
+        _action: Gio.SimpleAction,
+        _param: GLib.Variant | None,
+        action_name: str,
+    ) -> None:
+        """Handle keyboard shortcut actions by delegating to _on_detail_action.
+
+        Non-modifier shortcuts (f, Delete) are suppressed while the search
+        bar is active to avoid interfering with text entry.
+        """
+        # Suppress unmodified-key shortcuts when search is active.
+        unmodified = {"focus-session", "delete-session"}
+        if action_name in unmodified and self._search_bar.get_search_mode():
+            return
+
+        row_dict = self._get_selected_row_dict()
+        if row_dict is None:
+            return
+        # Map shortcut action names to detail panel action names.
+        name_map = {
+            "pause-session": "pause",
+            "resume-session": "resume",
+            "delete-session": "delete",
+            "focus-session": "focus",
+        }
+        detail_action = name_map.get(action_name)
+        if detail_action:
+            self._on_detail_action(detail_action, row_dict)
+
+    def _get_selected_row_dict(self) -> dict | None:
+        """Return the row dict for the currently selected session, or None."""
+        row = self._session_list.get_selected_row()
+        if row is None:
+            return None
+        child = row.get_child()
+        return child._session_row  # type: ignore[union-attr]
+
+    def _run_action_in_background(self, func, *args) -> None:
+        """Spawn a background thread to run an action function.
+
+        The last positional argument to *func* is always the on_done callback,
+        which is injected here to relay results to the main thread.
+        Prevents double-clicks via _action_in_flight guard.
+        """
+        if self._action_in_flight:
+            return
+        self._action_in_flight = True
+
+        def _on_done(message: str) -> None:
+            GLib.idle_add(self._on_action_done, message)
+
+        def _worker() -> None:
+            try:
+                func(*args, _on_done)
+            except Exception as exc:
+                log.exception("Action failed: %s", exc)
+                GLib.idle_add(self._on_action_done, f"Action failed: {exc}")
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_action_done(self, message: str) -> bool:
+        """Handle action completion on the main thread.
+
+        Shows a toast, clears the in-flight guard, and refreshes the list.
+        Returns False so GLib.idle_add does not reschedule.
+        """
+        self._action_in_flight = False
+        self._show_toast(message)
+        self._populate_sessions()
+        return False
+
+    def _show_toast(self, message: str) -> None:
+        """Show a brief toast notification."""
+        toast = Adw.Toast(title=message)
+        toast.set_timeout(3)
+        self._toast_overlay.add_toast(toast)
+
+    def _confirm_and_delete(self, row_dict: dict) -> None:
+        """Show a confirmation dialog before deleting a session."""
+        dialog = Adw.AlertDialog(
+            heading="Delete Session?",
+            body="Running sessions will be killed.",
+        )
+        dialog.add_response("cancel", "Cancel")
+        dialog.add_response("delete", "Delete")
+        dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
+        dialog.set_default_response("cancel")
+        dialog.set_close_response("cancel")
+        # Stash the row dict so the response callback can use it.
+        dialog._delete_row_dict = row_dict  # type: ignore[attr-defined]
+        dialog.choose(self, None, self._on_delete_response)
+
+    def _on_delete_response(
+        self,
+        dialog: Adw.AlertDialog,
+        result: Gio.AsyncResult,
+    ) -> None:
+        """Handle the delete confirmation dialog response."""
+        response = dialog.choose_finish(result)
+        if response == "delete":
+            row_dict = dialog._delete_row_dict  # type: ignore[attr-defined]
+            self._run_action_in_background(
+                gui_actions.delete_sessions, {row_dict["id"]},
+            )
+
+    # -- Phase 3: Right-click context menu on session list ---------------------
+
+    def _setup_context_menu(self) -> None:
+        """Attach a right-click context menu to the session list."""
+        # Build the GMenu model.
+        menu = Gio.Menu()
+        menu.append("Pause", "win.ctx-pause")
+        menu.append("Resume", "win.ctx-resume")
+        menu.append("Focus", "win.ctx-focus")
+        menu.append("Delete", "win.ctx-delete")
+        menu.append("Adopt", "win.ctx-adopt")
+
+        # PopoverMenu that shows the context menu.
+        self._ctx_popover = Gtk.PopoverMenu.new_from_model(menu)
+        self._ctx_popover.set_parent(self._session_list)
+        self._ctx_popover.set_has_arrow(False)
+
+        # Register context-menu actions.
+        for ctx_name, detail_name in [
+            ("ctx-pause", "pause"),
+            ("ctx-resume", "resume"),
+            ("ctx-focus", "focus"),
+            ("ctx-delete", "delete"),
+            ("ctx-adopt", "adopt"),
+        ]:
+            action = Gio.SimpleAction(name=ctx_name)
+            action.connect("activate", self._on_ctx_action, detail_name)
+            self.add_action(action)
+
+        # GestureClick for right-click (button 3).
+        gesture = Gtk.GestureClick(button=3)
+        gesture.connect("pressed", self._on_list_right_click)
+        self._session_list.add_controller(gesture)
+
+        # Track the row_dict targeted by the context menu.
+        self._ctx_row_dict: dict | None = None
+
+    def _on_list_right_click(
+        self,
+        gesture: Gtk.GestureClick,
+        _n_press: int,
+        x: float,
+        y: float,
+    ) -> None:
+        """Handle right-click on the session list: select row and show context menu."""
+        row = self._session_list.get_row_at_y(int(y))
+        if row is None:
+            return
+
+        # Select the row under the cursor.
+        self._session_list.select_row(row)
+        child = row.get_child()
+        row_dict = child._session_row  # type: ignore[union-attr]
+        self._ctx_row_dict = row_dict
+
+        status = row_dict["status"]
+        pid = row_dict.get("pid")
+        is_managed = status is not EffectiveStatus.UNMANAGED
+
+        # Enable/disable context actions based on session status.
+        self._set_action_enabled("ctx-pause", status is EffectiveStatus.RUNNING)
+        self._set_action_enabled(
+            "ctx-resume",
+            status in (EffectiveStatus.PAUSED, EffectiveStatus.STALE),
+        )
+        self._set_action_enabled(
+            "ctx-focus",
+            status is EffectiveStatus.RUNNING and pid is not None,
+        )
+        self._set_action_enabled("ctx-delete", is_managed)
+        self._set_action_enabled("ctx-adopt", status is EffectiveStatus.UNMANAGED)
+
+        # Position and show the popover at the click coordinates.
+        rect = Gdk.Rectangle()
+        rect.x = int(x)
+        rect.y = int(y)
+        rect.width = 1
+        rect.height = 1
+        self._ctx_popover.set_pointing_to(rect)
+        self._ctx_popover.popup()
+
+    def _set_action_enabled(self, action_name: str, enabled: bool) -> None:
+        """Enable or disable a window action by name."""
+        action = self.lookup_action(action_name)
+        if action is not None:
+            action.set_enabled(enabled)
+
+    def _on_ctx_action(
+        self,
+        _action: Gio.SimpleAction,
+        _param: GLib.Variant | None,
+        detail_name: str,
+    ) -> None:
+        """Handle context menu action activation."""
+        if self._ctx_row_dict is not None:
+            self._on_detail_action(detail_name, self._ctx_row_dict)
 
     # -- Phase 1.4: Status icon factory ---------------------------------------
 
@@ -509,6 +760,13 @@ class OverviewApp(Adw.Application):
 
         # Register Ctrl+F accelerator for the search toggle action.
         self.set_accels_for_action("win.toggle-search", ["<Control>f"])
+
+        # Phase 3: keyboard shortcuts for session actions.
+        self.set_accels_for_action("win.pause-session", ["<Control>s"])
+        self.set_accels_for_action("win.resume-session", ["<Control>o"])
+        self.set_accels_for_action("win.delete-session", ["Delete"])
+        self.set_accels_for_action("win.focus-session", ["f"])
+
         win.present()
 
 
