@@ -74,23 +74,28 @@ class DetailPanel(Gtk.ScrolledWindow):
 
         self._pause_btn = Gtk.Button(label="Pause", icon_name="media-playback-pause-symbolic")
         self._pause_btn.add_css_class("flat")
+        self._pause_btn.set_tooltip_text("Pause session (Ctrl+P)")
         self._pause_btn.connect("clicked", self._on_btn_clicked, "pause")
 
         self._resume_btn = Gtk.Button(label="Resume", icon_name="media-playback-start-symbolic")
         self._resume_btn.add_css_class("flat")
+        self._resume_btn.set_tooltip_text("Resume session (Ctrl+R)")
         self._resume_btn.connect("clicked", self._on_btn_clicked, "resume")
 
         self._focus_btn = Gtk.Button(label="Focus", icon_name="find-location-symbolic")
         self._focus_btn.add_css_class("flat")
+        self._focus_btn.set_tooltip_text("Focus terminal (Ctrl+G)")
         self._focus_btn.connect("clicked", self._on_btn_clicked, "focus")
 
         self._delete_btn = Gtk.Button(label="Delete", icon_name="user-trash-symbolic")
         self._delete_btn.add_css_class("flat")
         self._delete_btn.add_css_class("destructive-action")
+        self._delete_btn.set_tooltip_text("Delete session (Ctrl+Delete)")
         self._delete_btn.connect("clicked", self._on_btn_clicked, "delete")
 
         self._adopt_btn = Gtk.Button(label="Adopt", icon_name="list-add-symbolic")
         self._adopt_btn.add_css_class("flat")
+        self._adopt_btn.set_tooltip_text("Adopt unmanaged session")
         self._adopt_btn.connect("clicked", self._on_btn_clicked, "adopt")
 
         self._log_btn = Gtk.Button(label="Log", icon_name="document-open-symbolic")
