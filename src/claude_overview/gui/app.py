@@ -21,6 +21,7 @@ from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk  # noqa: E402
 from claude_overview.gui import actions as gui_actions  # noqa: E402
 from claude_overview.gui.common import relative_age, status_icon  # noqa: E402
 from claude_overview.gui.detail_panel import DetailPanel  # noqa: E402
+from claude_overview.gui.dialogs import show_new_session_dialog  # noqa: E402
 from claude_overview.state.discovery import (  # noqa: E402
     _sort_rows,
     discover_managed_sessions,
@@ -72,7 +73,8 @@ class OverviewWindow(Adw.ApplicationWindow):
         sidebar_header.set_title_widget(Gtk.Label(label="Sessions"))
 
         new_session_btn = Gtk.Button(icon_name="list-add-symbolic")
-        new_session_btn.set_tooltip_text("New session")
+        new_session_btn.set_tooltip_text("New session (Ctrl+N)")
+        new_session_btn.connect("clicked", self._on_new_session_clicked)
         sidebar_header.pack_start(new_session_btn)
 
         # -- Phase 1.7: Ended-sessions toggle button
@@ -190,6 +192,11 @@ class OverviewWindow(Adw.ApplicationWindow):
             action.connect("activate", self._on_shortcut_action, action_name)
             self.add_action(action)
 
+        # Phase 4: new-session action (Ctrl+N).
+        new_session_action = Gio.SimpleAction(name="new-session")
+        new_session_action.connect("activate", lambda *_: self._on_new_session_clicked(None))
+        self.add_action(new_session_action)
+
         # Phase 3: right-click context menu on session list rows.
         self._setup_context_menu()
 
@@ -206,6 +213,25 @@ class OverviewWindow(Adw.ApplicationWindow):
     ) -> None:
         """Toggle the search bar open/closed via Ctrl+F."""
         self._search_btn.set_active(not self._search_btn.get_active())
+
+    # -- Phase 4: New session dialog -------------------------------------------
+
+    def _on_new_session_clicked(self, _btn: Gtk.Button | None) -> None:
+        """Open the new-session dialog (triggered by + button or Ctrl+N)."""
+        show_new_session_dialog(self, self._on_new_session_result)
+
+    def _on_new_session_result(
+        self, cwd: str | None, profile: str | None, flags: str | None
+    ) -> None:
+        """Handle the result from the new-session dialog.
+
+        If *cwd* is None the user cancelled; otherwise launch in background.
+        """
+        if cwd is None:
+            return
+        self._run_action_in_background(
+            gui_actions.launch_new_session, cwd, profile, flags,
+        )
 
     # -- Phase 2: Session selection -> detail panel -----------------------------
 
@@ -262,6 +288,12 @@ class OverviewWindow(Adw.ApplicationWindow):
             self._run_action_in_background(
                 gui_actions.focus_session, row_dict["id"], pid,
             )
+        elif action == "log":
+            # Phase 6: transcript viewer (not yet implemented)
+            self._show_toast("Transcript viewer not yet available.")
+            self._content_toolbar.set_content(self._detail_panel)
+        else:
+            self._content_toolbar.set_content(self._empty_status)
 
     def _on_shortcut_action(
         self,
@@ -704,6 +736,9 @@ class OverviewApp(Adw.Application):
 
         # Register Ctrl+F accelerator for the search toggle action.
         self.set_accels_for_action("win.toggle-search", ["<Control>f"])
+
+        # Phase 4: Ctrl+N for new session.
+        self.set_accels_for_action("win.new-session", ["<Control>n"])
 
         # Phase 3: keyboard shortcuts for session actions.
         self.set_accels_for_action("win.pause-session", ["<Control>s"])

@@ -1,4 +1,4 @@
-"""Pure action functions for session management (pause, resume, focus, delete, adopt).
+"""Pure action functions for session management (pause, resume, focus, delete, adopt, launch).
 
 These functions encapsulate the business logic ported from tui.py but are
 framework-agnostic: they run synchronously in the calling thread (expected
@@ -429,3 +429,28 @@ def adopt_session(row_dict: dict, on_done: Callable[[str], None]) -> None:
     write_state(state)
 
     on_done(f"Adopted session {session_id[:8]}.")
+
+
+# ---------------------------------------------------------------------------
+# Launch
+# ---------------------------------------------------------------------------
+
+
+def launch_new_session(
+    cwd: str,
+    profile: str | None,
+    flags: str | None,
+    on_done: Callable[[str], None],
+) -> None:
+    """Launch a new Claude session. Runs in the calling thread (expected: background).
+
+    Delegates to ``claude_overview.launch.launch_session`` and reports the
+    result via *on_done*.
+    """
+    from claude_overview.launch import launch_session
+
+    try:
+        sid = launch_session(cwd=Path(cwd), profile=profile, flags=flags)
+        on_done(f"Launched session {sid[:8]}")
+    except Exception as exc:
+        on_done(f"Launch failed: {exc}")
