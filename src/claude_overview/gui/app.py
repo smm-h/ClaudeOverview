@@ -407,8 +407,7 @@ class OverviewWindow(Adw.ApplicationWindow):
             self._content_toolbar.set_content(self._empty_status)
             return
 
-        child = row.get_child()
-        row_dict = child._session_row  # type: ignore[union-attr]
+        row_dict = row._session_row  # type: ignore[union-attr]
         self._selected_session_id = row_dict["id"]
         self._detail_panel.show_session(row_dict)
         self._content_toolbar.set_content(self._detail_panel)
@@ -506,8 +505,7 @@ class OverviewWindow(Adw.ApplicationWindow):
         row = self._session_list.get_selected_row()
         if row is None:
             return None
-        child = row.get_child()
-        return child._session_row  # type: ignore[union-attr]
+        return row._session_row  # type: ignore[union-attr]
 
     def _run_action_in_background(self, func, *args) -> None:
         """Spawn a background thread to run an action function.
@@ -628,8 +626,7 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         # Select the row under the cursor.
         self._session_list.select_row(row)
-        child = row.get_child()
-        row_dict = child._session_row  # type: ignore[union-attr]
+        row_dict = row._session_row  # type: ignore[union-attr]
         self._ctx_row_dict = row_dict
 
         status = row_dict["status"]
@@ -833,8 +830,7 @@ class OverviewWindow(Adw.ApplicationWindow):
 
     def _filter_func(self, row: Gtk.ListBoxRow) -> bool:
         """Unified filter: hides ended sessions and applies search text."""
-        child = row.get_child()
-        row_dict = child._session_row  # type: ignore[union-attr]
+        row_dict = row._session_row  # type: ignore[union-attr]
 
         # Hide ended sessions when toggle is off.
         if not self._show_ended and row_dict["status"] is EffectiveStatus.ENDED:
@@ -853,7 +849,7 @@ class OverviewWindow(Adw.ApplicationWindow):
                 row_dict.get("branch", ""),
                 row_dict.get("launcher", ""),
                 row_dict["status"].value,
-                child.get_title(),
+                row.get_title(),
             ]
         )
 
@@ -878,8 +874,7 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         idx = 0
         while (row := self._session_list.get_row_at_index(idx)) is not None:
-            child = row.get_child()
-            row_dict = child._session_row  # type: ignore[union-attr]
+            row_dict = row._session_row  # type: ignore[union-attr]
             if row_dict["id"] == self._selected_session_id:
                 # Suppress the row-selected signal handler to avoid a
                 # redundant show_session call.
