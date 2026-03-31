@@ -173,6 +173,13 @@ def launch_session(
         env = dict(os.environ)
         env.update(extra_env)
 
+    # Inject CLAUDE_CONFIG_DIR when using a non-default profile.
+    default_config_dir = str(Path.home() / ".claude")
+    if profile and profile != default_config_dir:
+        if env is None:
+            env = dict(os.environ)
+        env["CLAUDE_CONFIG_DIR"] = profile
+
     # Write initial state file
     ensure_sessions_dir()
     now = datetime.now(timezone.utc).isoformat()

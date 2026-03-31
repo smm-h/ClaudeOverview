@@ -438,6 +438,13 @@ class OverviewApp(App):
                 if spf.is_file():
                     claude_cmd.extend(["--append-system-prompt-file", str(spf)])
 
+            # Inject CLAUDE_CONFIG_DIR when resuming with a non-default profile.
+            env: dict[str, str] | None = None
+            default_config_dir = str(Path.home() / ".claude")
+            if state.claude.profile and state.claude.profile != default_config_dir:
+                env = dict(os.environ)
+                env["CLAUDE_CONFIG_DIR"] = state.claude.profile
+
             # Launch terminal.
             name = state.claude.name or sid[:8]
             pid = terminal.launch(
@@ -445,6 +452,7 @@ class OverviewApp(App):
                 name=name,
                 cwd=cwd,
                 claude_command=claude_cmd,
+                env=env,
             )
 
             # Update state file with new PID and active status.
