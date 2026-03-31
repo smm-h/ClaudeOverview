@@ -62,7 +62,6 @@ class TranscriptReader:
         self._lines: list[bytes] = []
         self._summaries: dict[int, MessageSummary] = {}
         self._full_cache: dict[int, dict] = {}
-        self._loaded = False
         self._truncated = False
         self._skipped_bytes = 0
 
@@ -103,7 +102,6 @@ class TranscriptReader:
             return 0
 
         self._lines = [line for line in raw.split(b"\n") if line.strip()]
-        self._loaded = True
         self._summaries.clear()
         self._full_cache.clear()
         return len(self._lines)
