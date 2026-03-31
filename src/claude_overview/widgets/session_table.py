@@ -49,7 +49,9 @@ _HOME_PREFIX = str(Path.home())
 
 def shorten_path(path: str) -> str:
     """Replace the user's home directory prefix with ~ for compact display."""
-    if path.startswith(_HOME_PREFIX):
+    if path == _HOME_PREFIX:
+        return "~"
+    if path.startswith(_HOME_PREFIX + "/"):
         return "~" + path[len(_HOME_PREFIX):]
     return path
 
