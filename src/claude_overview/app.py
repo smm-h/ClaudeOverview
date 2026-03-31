@@ -1,7 +1,7 @@
 """CLI entry point for the `claude-overview` command.
 
 Routes subcommands to their handlers using lazy imports so that
-non-interactive commands (launch, check) never pull in Textual.
+non-interactive commands (launch, check) never pull in GTK or Textual.
 """
 
 from __future__ import annotations
@@ -12,7 +12,9 @@ def _print_help() -> None:
         "claude-overview -- Claude Code Session Manager\n"
         "\n"
         "Usage:\n"
-        "  claude-overview              Interactive TUI (default)\n"
+        "  claude-overview              Interactive GUI (default)\n"
+        "  claude-overview gui          Interactive GUI (explicit)\n"
+        "  claude-overview tui          Interactive TUI\n"
         "  claude-overview launch       Launch a new session (non-interactive)\n"
         "  claude-overview check        Health diagnostics\n"
         "  claude-overview help         Show this help\n"
@@ -27,8 +29,20 @@ def main() -> None:
     if len(sys.argv) > 1:
         cmd = sys.argv[1]
 
+        if cmd == "gui":
+            from claude_overview.gui.app import run_gui
+
+            run_gui()
+            return
+
+        if cmd == "tui":
+            from claude_overview.tui import OverviewApp
+
+            OverviewApp().run()
+            return
+
         if cmd == "launch":
-            # Lazy import: avoids pulling in Textual for non-interactive use.
+            # Lazy import: avoids pulling in Textual/GTK for non-interactive use.
             from claude_overview.launch import run_launch
 
             run_launch(sys.argv[2:])
@@ -49,7 +63,7 @@ def main() -> None:
         _print_help()
         sys.exit(1)
 
-    # No arguments: launch the interactive TUI.
-    from claude_overview.tui import OverviewApp
+    # No arguments: launch the interactive GUI.
+    from claude_overview.gui.app import run_gui
 
-    OverviewApp().run()
+    run_gui()
