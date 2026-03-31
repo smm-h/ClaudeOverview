@@ -144,12 +144,12 @@ def _derive_effective_status(
 
 def _epoch_ms_to_iso(epoch_ms: int) -> str:
     """Convert epoch milliseconds to an ISO 8601 UTC string."""
-    if epoch_ms <= 0:
-        return ""
     try:
+        if epoch_ms <= 0:
+            return ""
         dt = datetime.fromtimestamp(epoch_ms / 1000.0, tz=timezone.utc)
         return dt.isoformat()
-    except (OSError, ValueError, OverflowError):
+    except (OSError, ValueError, OverflowError, TypeError):
         return ""
 
 
