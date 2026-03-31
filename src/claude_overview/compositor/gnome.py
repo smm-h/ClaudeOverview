@@ -100,11 +100,16 @@ class GnomeCompositor(CompositorAdapter):
 
             monitors_raw = result[1]  # physical monitors
             logical_raw = result[2]  # logical monitors
+        except (DBusError, GLib.Error, TimeoutError, AttributeError) as exc:
+            log.warning("Failed to get monitor info: %s", exc)
+            return []
 
-            # Build connector -> (mode_width, mode_height) map from physical monitors.
-            # The current mode is identified by "is-current" in its properties dict.
-            connector_modes: dict[str, tuple[int, int]] = {}
-            for monitor in monitors_raw:
+        # Build connector -> (mode_width, mode_height) map from physical monitors.
+        # The current mode is identified by "is-current" in its properties dict.
+        # Per-monitor try/except so one malformed entry doesn't discard valid ones.
+        connector_modes: dict[str, tuple[int, int]] = {}
+        for monitor in monitors_raw:
+            try:
                 ids = monitor[0]  # (connector, vendor, product, serial)
                 connector = ids[0]
                 modes = monitor[1]
@@ -124,9 +129,14 @@ class GnomeCompositor(CompositorAdapter):
                     if is_current:
                         connector_modes[connector] = (mode[1], mode[2])
                         break
+            except (KeyError, IndexError, TypeError) as exc:
+                log.warning("Skipping malformed physical monitor entry: %s", exc)
 
-            result_monitors: list[dict] = []
-            for lm in logical_raw:
+        # Parse logical monitors into result dicts.
+        # Per-monitor try/except so one malformed entry preserves the rest.
+        result_monitors: list[dict] = []
+        for lm in logical_raw:
+            try:
                 x, y, scale = lm[0], lm[1], lm[2]
                 primary = lm[4]
                 assigned = lm[5]  # array of (connector, vendor, product, serial)
@@ -155,9 +165,8 @@ class GnomeCompositor(CompositorAdapter):
                     "connector": connector,
                     "primary": primary,
                 })
+            except (KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
+                log.warning("Skipping malformed logical monitor entry: %s", exc)
 
-            return result_monitors
-        except (DBusError, GLib.Error, TimeoutError, AttributeError, KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
-            log.warning("Failed to get monitor info: %s", exc)
-            return []
+        return result_monitors
 
