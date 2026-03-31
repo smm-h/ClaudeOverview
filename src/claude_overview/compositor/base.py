@@ -40,3 +40,39 @@ class CompositorAdapter(abc.ABC):
     def is_available(self) -> bool:
         """Return True if the compositor integration is functional."""
         ...
+
+    def infer_monitor(self, x: int, y: int, width: int, height: int) -> dict | None:
+        """Infer which monitor a window belongs to from its geometry.
+
+        Algorithm:
+          1. Compute overlap area between the window rect and each monitor.
+             Return the monitor with the largest overlap.
+          2. If no overlap with any monitor, return the primary monitor.
+          3. If no primary, return the first monitor.
+          4. If no monitors at all, return None.
+        """
+        monitors = self.get_monitors()
+        if not monitors:
+            return None
+
+        # Find monitor with the largest overlap area.
+        best = None
+        best_area = 0
+        for m in monitors:
+            ox = max(x, m["x"])
+            oy = max(y, m["y"])
+            ox2 = min(x + width, m["x"] + m["width"])
+            oy2 = min(y + height, m["y"] + m["height"])
+            overlap = max(0, ox2 - ox) * max(0, oy2 - oy)
+            if overlap > best_area:
+                best_area = overlap
+                best = m
+        if best is not None:
+            return best
+
+        # No overlap -- fall back to primary monitor.
+        for m in monitors:
+            if m.get("primary"):
+                return m
+
+        return monitors[0]
