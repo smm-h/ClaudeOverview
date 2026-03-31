@@ -170,6 +170,15 @@ class DetailPanel(Gtk.ScrolledWindow):
             if age:
                 created_subtitle = f"{created_at}  ({age})"
         self._add_row(session_group, "Created", created_subtitle or "Unknown")
+
+        # Show ended_at timestamp when the session has ended.
+        if state is not None and state.ended_at:
+            ended_subtitle = state.ended_at
+            ended_age = relative_age(state.ended_at)
+            if ended_age:
+                ended_subtitle = f"{state.ended_at}  ({ended_age})"
+            self._add_row(session_group, "Ended", ended_subtitle)
+
         self._content_box.append(session_group)
 
         # -- Section: Project --------------------------------------------------
@@ -270,6 +279,8 @@ class DetailPanel(Gtk.ScrolledWindow):
             or claude.name
             or claude.cli_flags
             or claude.transcript_path
+            or claude.system_prompt_file
+            or claude.resume_flag
         )
         if has_claude:
             claude_group = Adw.PreferencesGroup(title="Claude")
@@ -281,6 +292,11 @@ class DetailPanel(Gtk.ScrolledWindow):
                 self._add_row(
                     claude_group, "CLI Flags", " ".join(claude.cli_flags)
                 )
+            if claude.system_prompt_file:
+                display_spf = claude.system_prompt_file.replace(home, "~", 1)
+                self._add_row(claude_group, "System Prompt File", display_spf)
+            if claude.resume_flag:
+                self._add_row(claude_group, "Resume Flag", claude.resume_flag)
             if claude.transcript_path:
                 display_tp = claude.transcript_path.replace(home, "~", 1)
                 self._add_row(claude_group, "Transcript", display_tp)
@@ -291,6 +307,8 @@ class DetailPanel(Gtk.ScrolledWindow):
         if pr.paused_at:
             pause_group = Adw.PreferencesGroup(title="Pause/Resume")
             self._add_row(pause_group, "Paused at", pr.paused_at)
+            if pr.terminal:
+                self._add_row(pause_group, "Terminal", pr.terminal)
             if pr.geometry:
                 geo = pr.geometry
                 geo_str = f"{geo.x}, {geo.y}, {geo.width} x {geo.height}"
@@ -472,7 +490,7 @@ class DetailPanel(Gtk.ScrolledWindow):
 
     def _open_directory(self, path: str) -> None:
         """Open a directory in the system file manager."""
-        self._open_uri(f"file://{path}")
+        self._open_uri(GLib.filename_to_uri(path, None))
 
     def _open_uri(self, uri: str) -> None:
         """Open a URI using Gtk.UriLauncher."""

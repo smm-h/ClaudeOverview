@@ -61,6 +61,12 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Track the currently selected session ID for selection preservation.
         self._selected_session_id: str | None = None
 
+        # Guard: suppresses _on_session_selected while _restore_selection
+        # is programmatically re-selecting a row, avoiding a redundant
+        # show_session call (the signal handler would call it, then
+        # _restore_selection would call it again).
+        self._restoring_selection: bool = False
+
         # Guard: prevent double-clicks on action buttons while an action
         # is running in a background thread.
         self._action_in_flight: bool = False
@@ -390,6 +396,11 @@ class OverviewWindow(Adw.ApplicationWindow):
         self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow | None
     ) -> None:
         """Show the detail panel for the selected session, or the empty page."""
+        # Skip when _restore_selection is driving the select_row call --
+        # it will call show_session itself after the signal returns.
+        if self._restoring_selection:
+            return
+
         if row is None:
             self._selected_session_id = None
             self._detail_panel.clear()
@@ -870,8 +881,12 @@ class OverviewWindow(Adw.ApplicationWindow):
             child = row.get_child()
             row_dict = child._session_row  # type: ignore[union-attr]
             if row_dict["id"] == self._selected_session_id:
+                # Suppress the row-selected signal handler to avoid a
+                # redundant show_session call.
+                self._restoring_selection = True
                 self._session_list.select_row(row)
-                # Also refresh the detail panel with potentially updated data.
+                self._restoring_selection = False
+                # Refresh the detail panel with potentially updated data.
                 self._detail_panel.show_session(row_dict)
                 return
             idx += 1
