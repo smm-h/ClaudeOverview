@@ -307,7 +307,9 @@ class OverviewApp(App):
                 skipped += 1
                 continue
 
-            pid = state.pid
+            # Use the effective PID from the row dict -- it may differ from
+            # state.pid when the stored PID was a dead terminal launcher.
+            pid = row.get("pid")
             if pid is None:
                 skipped += 1
                 continue
@@ -574,11 +576,10 @@ class OverviewApp(App):
             self.set_status("Focus: session is not running.")
             return
 
-        state = row.get("state")
+        # row["pid"] is the effective PID set during discovery -- it already
+        # accounts for the terminal-launcher fallback, so no need to consult
+        # state.pid separately.
         pid = row.get("pid")
-        # For unmanaged sessions, pid comes from the row dict directly.
-        if state is not None and state.pid is not None:
-            pid = state.pid
         if pid is None:
             self.set_status("Focus: no PID available.")
             return

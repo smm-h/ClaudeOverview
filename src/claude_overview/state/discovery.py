@@ -95,8 +95,12 @@ def _scan_claude_pid_files() -> list[dict]:
 def _derive_effective_status(
     state: SessionState,
     claude_pid_by_session: dict[str, int] | None = None,
-) -> EffectiveStatus:
+) -> tuple[EffectiveStatus, int | None]:
     """Compute the effective display status from a stored SessionState.
+
+    Returns (effective_status, effective_pid) where effective_pid may differ
+    from state.pid when the stored PID is a dead terminal launcher and the
+    real Claude PID was found via Claude's own PID files.
 
     - ACTIVE + PID alive and is claude -> RUNNING
     - ACTIVE + PID dead or not claude  -> STALE
@@ -116,25 +120,22 @@ def _derive_effective_status(
             and is_pid_alive(state.pid)
             and is_claude_process(state.pid)
         ):
-            return EffectiveStatus.RUNNING
+            return EffectiveStatus.RUNNING, state.pid
 
         # Fallback: the stored PID may be a dead terminal launcher.
         # Look up the real Claude PID from Claude's own PID files.
         if claude_pid_by_session:
             real_pid = claude_pid_by_session.get(state.id)
             if real_pid is not None:
-                # Patch the state so callers (pause, delete) use the
-                # correct PID for process management.
-                state.pid = real_pid
-                return EffectiveStatus.RUNNING
+                return EffectiveStatus.RUNNING, real_pid
 
-        return EffectiveStatus.STALE
+        return EffectiveStatus.STALE, state.pid
 
     if state.status == StoredStatus.PAUSED:
-        return EffectiveStatus.PAUSED
+        return EffectiveStatus.PAUSED, state.pid
 
     # StoredStatus.ENDED (or any unknown value)
-    return EffectiveStatus.ENDED
+    return EffectiveStatus.ENDED, state.pid
 
 
 # ---------------------------------------------------------------------------
@@ -201,17 +202,16 @@ def discover_managed_sessions() -> tuple[list[dict], set[str], set[int]]:
     managed_pids: set[int] = set()
 
     for state in states:
-        eff_status = _derive_effective_status(state, claude_pid_by_session)
+        eff_status, eff_pid = _derive_effective_status(state, claude_pid_by_session)
         managed_session_ids.add(state.id)
-        # Note: state.pid may have been patched by _derive_effective_status
-        # to the real Claude PID (from Claude's PID files) if the stored
-        # PID was a dead terminal launcher.
-        if state.pid is not None:
-            managed_pids.add(state.pid)
+        # eff_pid may differ from state.pid when the stored PID was a dead
+        # terminal launcher and the real Claude PID was found via PID files.
+        if eff_pid is not None:
+            managed_pids.add(eff_pid)
         rows.append({
             "id": state.id,
             "status": eff_status,
-            "pid": state.pid,
+            "pid": eff_pid,
             "directory": state.project.cwd,
             "branch": state.project.git_branch,
             "launcher": state.launcher.tool,
