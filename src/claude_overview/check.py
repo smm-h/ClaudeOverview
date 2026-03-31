@@ -66,17 +66,35 @@ def _check_mutter_display_config() -> tuple[str, str]:
 
 
 def _check_stale_sessions() -> tuple[str, str]:
-    """Count sessions with stored status ACTIVE but dead PIDs."""
+    """Count sessions with stored status ACTIVE but dead PIDs.
+
+    Uses the same fallback logic as discovery: if the stored PID is a
+    dead terminal launcher, check Claude's own PID files by session ID.
+    """
     from claude_overview.state.store import read_all_states
     from claude_overview.state.schema import StoredStatus
+    from claude_overview.state.discovery import _scan_claude_pid_files
     from claude_overview.process.tree import is_pid_alive, is_claude_process
+
+    # Build session-id -> claude PID lookup from Claude's PID files.
+    claude_pid_by_session: dict[str, int] = {
+        e["session_id"]: e["pid"]
+        for e in _scan_claude_pid_files()
+        if e["session_id"]
+    }
 
     states = read_all_states()
     stale = 0
     for state in states:
         if state.status == StoredStatus.ACTIVE:
-            if state.pid is None or not is_pid_alive(state.pid) or not is_claude_process(state.pid):
-                stale += 1
+            pid = state.pid
+            if pid is not None and is_pid_alive(pid) and is_claude_process(pid):
+                continue
+            # Fallback: check Claude's PID files for the real PID.
+            real_pid = claude_pid_by_session.get(state.id)
+            if real_pid is not None:
+                continue
+            stale += 1
 
     if stale:
         return "WARN", f"{stale} stale session(s)"

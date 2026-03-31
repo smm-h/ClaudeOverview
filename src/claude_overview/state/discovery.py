@@ -92,21 +92,42 @@ def _scan_claude_pid_files() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def _derive_effective_status(state: SessionState) -> EffectiveStatus:
+def _derive_effective_status(
+    state: SessionState,
+    claude_pid_by_session: dict[str, int] | None = None,
+) -> EffectiveStatus:
     """Compute the effective display status from a stored SessionState.
 
     - ACTIVE + PID alive and is claude -> RUNNING
     - ACTIVE + PID dead or not claude  -> STALE
     - PAUSED                           -> PAUSED
     - ENDED                            -> ENDED
+
+    The stored PID may be a short-lived terminal launcher (e.g. ptyxis)
+    that exits immediately after spawning.  When the stored PID fails the
+    liveness check, we fall back to *claude_pid_by_session* -- a mapping
+    from session-id to the real Claude PID obtained from Claude's own PID
+    files (``~/.claude*/sessions/<pid>.json``).
     """
     if state.status == StoredStatus.ACTIVE:
+        # Fast path: stored PID is the real claude process.
         if (
             state.pid is not None
             and is_pid_alive(state.pid)
             and is_claude_process(state.pid)
         ):
             return EffectiveStatus.RUNNING
+
+        # Fallback: the stored PID may be a dead terminal launcher.
+        # Look up the real Claude PID from Claude's own PID files.
+        if claude_pid_by_session:
+            real_pid = claude_pid_by_session.get(state.id)
+            if real_pid is not None:
+                # Patch the state so callers (pause, delete) use the
+                # correct PID for process management.
+                state.pid = real_pid
+                return EffectiveStatus.RUNNING
+
         return EffectiveStatus.STALE
 
     if state.status == StoredStatus.PAUSED:
@@ -144,17 +165,31 @@ def discover_sessions() -> list[dict]:
     Each dict has keys: id, status, pid, directory, branch, launcher,
     created_at, state.
     """
-    # Step 1: Read all BetterClaude state files.
+    # Step 1: Scan Claude PID files for live processes.
+    # Done first so we can build a session-id -> PID lookup that
+    # _derive_effective_status uses as a fallback when the stored PID
+    # is a dead terminal launcher (e.g. ptyxis exits after spawning).
+    pid_entries = _scan_claude_pid_files()
+    claude_pid_by_session: dict[str, int] = {
+        e["session_id"]: e["pid"]
+        for e in pid_entries
+        if e["session_id"]
+    }
+
+    # Step 2: Read all BetterClaude state files.
     states = read_all_states()
 
-    # Step 2: Derive effective status for each and build row dicts.
+    # Step 3: Derive effective status for each and build row dicts.
     rows: list[dict] = []
     managed_session_ids: set[str] = set()
     managed_pids: set[int] = set()
 
     for state in states:
-        eff_status = _derive_effective_status(state)
+        eff_status = _derive_effective_status(state, claude_pid_by_session)
         managed_session_ids.add(state.id)
+        # Note: state.pid may have been patched by _derive_effective_status
+        # to the real Claude PID (from Claude's PID files) if the stored
+        # PID was a dead terminal launcher.
         if state.pid is not None:
             managed_pids.add(state.pid)
         rows.append({
@@ -167,9 +202,6 @@ def discover_sessions() -> list[dict]:
             "created_at": state.created_at,
             "state": state,
         })
-
-    # Step 3: Scan Claude PID files for live processes.
-    pid_entries = _scan_claude_pid_files()
 
     # Step 4: Find unmanaged sessions (live Claude PIDs not in BetterClaude state).
     for entry in pid_entries:
