@@ -7,6 +7,7 @@ so the compositor can track each window independently.
 from __future__ import annotations
 
 import subprocess
+import threading
 from pathlib import Path
 
 from claude_overview.terminal.base import TerminalAdapter
@@ -50,4 +51,12 @@ class PtyxisAdapter(TerminalAdapter):
         ]
 
         proc = subprocess.Popen(cmd, env=env)
+
+        # Reap the child in a daemon thread to avoid leaving a zombie
+        # process in the process table.  ptyxis -s (standalone) stays
+        # alive until the terminal window is closed, so without this
+        # the zombie would persist for the entire session lifetime.
+        reaper = threading.Thread(target=proc.wait, daemon=True)
+        reaper.start()
+
         return proc.pid
