@@ -15,10 +15,27 @@ import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 
-from gi.repository import Adw, GLib, Gtk  # noqa: E402
+from gi.repository import Adw, Gio, GLib, GObject, Gtk  # noqa: E402
 
-from claude_overview.state.discovery import discover_managed_sessions
+from claude_overview.state.discovery import (
+    _sort_rows,
+    discover_managed_sessions,
+    discover_unmanaged_sessions,
+)
 from claude_overview.state.schema import EffectiveStatus, SessionState
+
+# Refresh intervals in seconds.
+_MANAGED_REFRESH_INTERVAL = 5
+_ORPHAN_SCAN_INTERVAL = 30
+
+# Map EffectiveStatus to (icon_name, css_class).
+_STATUS_STYLE: dict[EffectiveStatus, tuple[str, str]] = {
+    EffectiveStatus.RUNNING: ("radio-symbolic", "success"),
+    EffectiveStatus.PAUSED: ("radio-symbolic", "accent"),
+    EffectiveStatus.STALE: ("radio-symbolic", "warning"),
+    EffectiveStatus.ENDED: ("radio-symbolic", "dim-label"),
+    EffectiveStatus.UNMANAGED: ("radio-mixed-symbolic", "dim-label"),
+}
 
 
 class OverviewWindow(Adw.ApplicationWindow):
@@ -33,12 +50,16 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._managed_pids: set[int] = set()
         self._show_ended: bool = False
 
+        # Timer source IDs for cancellation.
+        self._managed_timer_id: int = 0
+        self._orphan_timer_id: int = 0
+
         self._build_ui()
 
     # -- UI construction ------------------------------------------------------
 
     def _build_ui(self) -> None:
-        # Sidebar: header with "+" button + scrollable session list
+        # Sidebar: header with "+" button, search toggle, ended toggle
         sidebar_header = Adw.HeaderBar()
         sidebar_header.set_title_widget(Gtk.Label(label="Sessions"))
 
@@ -46,6 +67,33 @@ class OverviewWindow(Adw.ApplicationWindow):
         new_session_btn.set_tooltip_text("New session")
         sidebar_header.pack_start(new_session_btn)
 
+        # -- Phase 1.7: Ended-sessions toggle button
+        self._ended_btn = Gtk.ToggleButton(icon_name="view-more-symbolic")
+        self._ended_btn.set_tooltip_text("Show ended sessions")
+        self._ended_btn.connect("toggled", self._on_ended_toggled)
+        sidebar_header.pack_end(self._ended_btn)
+
+        # -- Phase 1.6: Search toggle button
+        self._search_btn = Gtk.ToggleButton(icon_name="system-search-symbolic")
+        self._search_btn.set_tooltip_text("Search sessions")
+        sidebar_header.pack_end(self._search_btn)
+
+        # -- Phase 1.6: Search bar + entry
+        self._search_entry = Gtk.SearchEntry()
+        self._search_entry.set_hexpand(True)
+        self._search_bar = Gtk.SearchBar()
+        self._search_bar.set_child(self._search_entry)
+        self._search_bar.connect_entry(self._search_entry)
+        self._search_entry.connect("search-changed", self._on_search_changed)
+        # Bidirectional binding between toggle button and search bar mode.
+        self._search_btn.bind_property(
+            "active",
+            self._search_bar,
+            "search-mode-enabled",
+            GObject.BindingFlags.BIDIRECTIONAL,
+        )
+
+        # Session list box
         self._session_list = Gtk.ListBox()
         self._session_list.add_css_class("navigation-sidebar")
         self._session_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
@@ -56,9 +104,14 @@ class OverviewWindow(Adw.ApplicationWindow):
         )
         sidebar_scroll.set_child(self._session_list)
 
+        # Use a vertical box to stack search bar above the scroll window.
+        sidebar_content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        sidebar_content.append(self._search_bar)
+        sidebar_content.append(sidebar_scroll)
+
         sidebar_toolbar = Adw.ToolbarView()
         sidebar_toolbar.add_top_bar(sidebar_header)
-        sidebar_toolbar.set_content(sidebar_scroll)
+        sidebar_toolbar.set_content(sidebar_content)
 
         sidebar_page = Adw.NavigationPage(
             title="Sessions",
@@ -99,7 +152,84 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         self.set_content(self._toast_overlay)
 
+        # Typing anywhere in the window activates the search bar.
+        self._search_bar.set_key_capture_widget(self)
+
+        # -- Phase 1.6: Ctrl+F keyboard shortcut for search toggle
+        toggle_search_action = Gio.SimpleAction(name="toggle-search")
+        toggle_search_action.connect("activate", self._on_toggle_search)
+        self.add_action(toggle_search_action)
+
         self._populate_sessions()
+        self._start_timers()
+
+    # -- Phase 1.6: Search action callback ------------------------------------
+
+    def _on_toggle_search(
+        self, _action: Gio.SimpleAction, _param: GLib.Variant | None
+    ) -> None:
+        """Toggle the search bar open/closed via Ctrl+F."""
+        self._search_btn.set_active(not self._search_btn.get_active())
+
+    # -- Phase 1.4: Status icon factory ---------------------------------------
+
+    @staticmethod
+    def _status_icon(status: EffectiveStatus) -> Gtk.Image:
+        """Return a colored symbolic icon representing the session status."""
+        icon_name, css_class = _STATUS_STYLE.get(
+            status, ("radio-symbolic", "dim-label")
+        )
+        image = Gtk.Image.new_from_icon_name(icon_name)
+        image.add_css_class(css_class)
+        return image
+
+    # -- Phase 1.5: Periodic timers -------------------------------------------
+
+    def _start_timers(self) -> None:
+        """Set up periodic refresh timers for managed and orphan scanning."""
+        self._managed_timer_id = GLib.timeout_add_seconds(
+            _MANAGED_REFRESH_INTERVAL, self._on_managed_timer
+        )
+        self._orphan_timer_id = GLib.timeout_add_seconds(
+            _ORPHAN_SCAN_INTERVAL, self._on_orphan_timer
+        )
+
+    def _on_managed_timer(self) -> bool:
+        """Timer callback: re-discover managed sessions every N seconds."""
+        self._populate_sessions()
+        return True  # keep the timer alive
+
+    def _on_orphan_timer(self) -> bool:
+        """Timer callback: scan for orphan/unmanaged sessions periodically."""
+        self._scan_orphans()
+        return True  # keep the timer alive
+
+    def _scan_orphans(self) -> None:
+        """Spawn a background thread to discover unmanaged sessions."""
+        # Snapshot current managed sets so the thread reads consistent data.
+        sids = self._managed_session_ids.copy()
+        pids = self._managed_pids.copy()
+
+        def _discover() -> None:
+            unmanaged = discover_unmanaged_sessions(sids, pids)
+            GLib.idle_add(self._on_orphans_discovered, unmanaged)
+
+        threading.Thread(target=_discover, daemon=True).start()
+
+    def _on_orphans_discovered(self, unmanaged_rows: list[dict]) -> bool:
+        """Merge newly-discovered unmanaged rows into the session list.
+
+        Replaces any existing UNMANAGED rows, re-sorts, and rebuilds.
+        Returns False so GLib.idle_add does not reschedule.
+        """
+        # Strip old unmanaged rows and append new ones.
+        managed = [
+            r for r in self._all_rows if r["status"] is not EffectiveStatus.UNMANAGED
+        ]
+        self._all_rows = managed + unmanaged_rows
+        _sort_rows(self._all_rows)
+        self._rebuild_list()
+        return False
 
     # -- Session discovery (runs in background thread) -------------------------
 
@@ -124,24 +254,39 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         Returns False so GLib.idle_add does not reschedule.
         """
-        self._all_rows = rows
         self._managed_session_ids = managed_session_ids
         self._managed_pids = managed_pids
 
-        # Clear existing rows from the list box.
+        # Preserve any existing unmanaged rows (they come from orphan scans).
+        unmanaged = [
+            r for r in self._all_rows if r["status"] is EffectiveStatus.UNMANAGED
+        ]
+        self._all_rows = rows + unmanaged
+        _sort_rows(self._all_rows)
+        self._rebuild_list()
+        return False  # do not reschedule
+
+    # -- List rebuilding (shared by discovery + orphan callbacks) ---------------
+
+    def _rebuild_list(self) -> None:
+        """Clear and repopulate the session list box from _all_rows.
+
+        Filtering (search + ended toggle) is handled by the GtkListBox
+        filter function, so all rows are added unconditionally here.
+        """
+        # Clear existing rows.
         while (child := self._session_list.get_row_at_index(0)) is not None:
             self._session_list.remove(child)
 
         home = os.path.expanduser("~")
 
-        for row_dict in rows:
-            # Optionally hide ENDED sessions.
-            if not self._show_ended and row_dict["status"] is EffectiveStatus.ENDED:
-                continue
-
+        for row_dict in self._all_rows:
             action_row = Adw.ActionRow()
-            # Stash the row dict for later selection handling.
+            # Stash the row dict for filter/selection handling.
             action_row._session_row = row_dict  # type: ignore[attr-defined]
+
+            # -- Phase 1.4: status icon prefix
+            action_row.add_prefix(self._status_icon(row_dict["status"]))
 
             # -- Title: prefer claude.name > repo_shorthand > dir basename > id[:8]
             state: SessionState | None = row_dict.get("state")
@@ -177,7 +322,44 @@ class OverviewWindow(Adw.ApplicationWindow):
 
             self._session_list.append(action_row)
 
-        return False  # do not reschedule
+        # Install (or re-install) the unified filter function.
+        self._session_list.set_filter_func(self._filter_func)
+
+    # -- Filtering (search + ended toggle) ------------------------------------
+
+    def _filter_func(self, row: Gtk.ListBoxRow) -> bool:
+        """Unified filter: hides ended sessions and applies search text."""
+        child = row.get_child()
+        row_dict = child._session_row  # type: ignore[union-attr]
+
+        # Hide ended sessions when toggle is off.
+        if not self._show_ended and row_dict["status"] is EffectiveStatus.ENDED:
+            return False
+
+        # Search filter.
+        search_text = self._search_entry.get_text().strip().lower()
+        if not search_text:
+            return True
+
+        return any(
+            search_text in (field or "").lower()
+            for field in [
+                row_dict.get("id", ""),
+                row_dict.get("directory", ""),
+                row_dict.get("branch", ""),
+                row_dict["status"].value,
+                child.get_title(),
+            ]
+        )
+
+    def _on_search_changed(self, _entry: Gtk.SearchEntry) -> None:
+        """Re-run the filter when the search text changes."""
+        self._session_list.invalidate_filter()
+
+    def _on_ended_toggled(self, btn: Gtk.ToggleButton) -> None:
+        """Show or hide ended sessions when the toggle changes."""
+        self._show_ended = btn.get_active()
+        self._session_list.invalidate_filter()
 
     # -- Helpers ---------------------------------------------------------------
 
@@ -225,6 +407,8 @@ class OverviewApp(Adw.Application):
         win = self.props.active_window
         if not win:
             win = OverviewWindow(application=self)
+        # Register Ctrl+F accelerator for the search toggle action.
+        self.set_accels_for_action("win.toggle-search", ["<Control>f"])
         win.present()
 
 
