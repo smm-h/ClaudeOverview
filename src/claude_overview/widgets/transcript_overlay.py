@@ -44,6 +44,14 @@ class TranscriptOverlay(ModalScreen[None]):
         margin: 0 0 1 0;
         height: auto;
     }
+    .truncation-notice {
+        background: $warning;
+        color: $text;
+        text-align: center;
+        padding: 0 1;
+        margin: 0 0 1 0;
+        height: auto;
+    }
     """
 
     BINDINGS = [
@@ -81,6 +89,13 @@ class TranscriptOverlay(ModalScreen[None]):
         if count == 0:
             lv.mount(ListItem(Static("Transcript is empty.")))
             return
+
+        if self._reader.truncated:
+            notice = Static(
+                "Large transcript: showing most recent messages only.",
+                classes="truncation-notice",
+            )
+            lv.append(ListItem(notice))
 
         for i in range(count):
             data = self._reader.get_full(i)

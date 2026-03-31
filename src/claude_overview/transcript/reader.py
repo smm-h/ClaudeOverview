@@ -51,8 +51,8 @@ def resolve_transcript_path(
 class TranscriptReader:
     """Reads and parses a JSONL transcript file.
 
-    Phase 8a: simple full-file load for files under MAX_SIMPLE_LOAD.
-    Phase 8b will add a sliding-window reader for larger files.
+    Files under MAX_SIMPLE_LOAD are loaded in full. Larger files are
+    tail-loaded (last MAX_SIMPLE_LOAD bytes) to avoid MemoryError.
     """
 
     MAX_SIMPLE_LOAD = 10 * 1024 * 1024  # 10MB
@@ -63,6 +63,8 @@ class TranscriptReader:
         self._summaries: dict[int, MessageSummary] = {}
         self._full_cache: dict[int, dict] = {}
         self._loaded = False
+        self._truncated = False
+        self._skipped_bytes = 0
 
     def load(self) -> int:
         """Load the file. Returns the number of lines (messages).
@@ -76,16 +78,26 @@ class TranscriptReader:
             log.warning("Transcript file disappeared: %s", self.path)
             return 0
 
-        if size > self.MAX_SIMPLE_LOAD:
-            log.warning(
-                "Transcript %s is %dMB, exceeding simple-load limit",
-                self.path,
-                size // (1024 * 1024),
-            )
-            # Phase 8b will handle this with a sliding window
-
         try:
-            raw = self.path.read_bytes()
+            if size > self.MAX_SIMPLE_LOAD:
+                # Tail-load: read only the last MAX_SIMPLE_LOAD bytes, then
+                # discard the first partial line to avoid broken JSON.
+                skip = size - self.MAX_SIMPLE_LOAD
+                with open(self.path, "rb") as f:
+                    f.seek(skip)
+                    raw = f.read()
+                # Drop partial first line
+                nl = raw.find(b"\n")
+                if nl != -1:
+                    raw = raw[nl + 1 :]
+                self._truncated = True
+                self._skipped_bytes = skip
+                log.info(
+                    "Tail-loaded %s (%dMB), skipped first %dMB",
+                    self.path, size // (1024 * 1024), skip // (1024 * 1024),
+                )
+            else:
+                raw = self.path.read_bytes()
         except FileNotFoundError:
             log.warning("Transcript file disappeared: %s", self.path)
             return 0
@@ -99,6 +111,10 @@ class TranscriptReader:
     @property
     def line_count(self) -> int:
         return len(self._lines)
+
+    @property
+    def truncated(self) -> bool:
+        return self._truncated
 
     def get_summary(self, index: int) -> MessageSummary | None:
         """Get a partial parse of line at index. Uses msgspec for speed."""
