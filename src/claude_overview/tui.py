@@ -103,6 +103,7 @@ class OverviewApp(App):
                 if result:
                     self.action_refresh_table()
                     self._run_startup_checks()
+                    self.set_interval(30, self._periodic_orphan_scan)
                 else:
                     self.exit()
 
@@ -110,9 +111,7 @@ class OverviewApp(App):
         else:
             self.action_refresh_table()
             self._run_startup_checks()
-
-        # Periodic background orphan scan every 30 seconds.
-        self.set_interval(30, self._periodic_orphan_scan)
+            self.set_interval(30, self._periodic_orphan_scan)
 
     @work(thread=True)
     def _run_startup_checks(self) -> None:
