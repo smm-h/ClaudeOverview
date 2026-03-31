@@ -283,7 +283,7 @@ class OverviewApp(App):
         from datetime import datetime, timezone
 
         from claude_overview.compositor.gnome import GnomeCompositor
-        from claude_overview.process.tree import find_terminal_ancestor, is_pid_alive
+        from claude_overview.process.tree import find_terminal_ancestor, is_claude_process, is_pid_alive
         from claude_overview.state.schema import StoredStatus, WindowGeometry
         from claude_overview.state.store import write_state
 
@@ -357,7 +357,11 @@ class OverviewApp(App):
                     if not is_pid_alive(pid):
                         break
                 else:
-                    os.kill(pid, signal.SIGKILL)
+                    # Guard: PID may have been reused after SIGTERM killed it.
+                    if is_claude_process(pid):
+                        os.kill(pid, signal.SIGKILL)
+                    else:
+                        log.warning("PID %d is no longer a claude process; skipping SIGKILL", pid)
             except ProcessLookupError:
                 pass  # Already dead
 
@@ -789,7 +793,7 @@ class OverviewApp(App):
         import signal
         import time
 
-        from claude_overview.process.tree import is_pid_alive
+        from claude_overview.process.tree import is_claude_process, is_pid_alive
         from claude_overview.state.store import delete_state
 
         rows, _, _ = discover_managed_sessions()
@@ -808,7 +812,11 @@ class OverviewApp(App):
                         if not is_pid_alive(pid):
                             break
                     else:
-                        os.kill(pid, signal.SIGKILL)
+                        # Guard: PID may have been reused after SIGTERM killed it.
+                        if is_claude_process(pid):
+                            os.kill(pid, signal.SIGKILL)
+                        else:
+                            log.warning("PID %d is no longer a claude process; skipping SIGKILL", pid)
                 except ProcessLookupError:
                     pass
 
