@@ -71,6 +71,11 @@ class TranscriptReader:
         Returns 0 if the file has been deleted since the reader was created
         (TOCTOU race between path resolution and load).
         """
+        # Reset truncation state so a re-load of a now-smaller file
+        # does not carry stale "truncated" from a previous call.
+        self._truncated = False
+        self._skipped_bytes = 0
+
         try:
             size = self.path.stat().st_size
         except FileNotFoundError:
