@@ -67,6 +67,24 @@ class NewSessionPrompt(ModalScreen[dict | None]):
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _is_valid_claude_profile(path: Path) -> bool:
+        """Check whether *path* looks like a real Claude profile directory.
+
+        A valid profile must contain at least one of: ``settings.json``,
+        ``credentials.json``, ``.credentials.json``, a ``projects/`` dir,
+        or a ``sessions/`` dir.  Mirrors the GUI's validation in
+        ``gui/dialogs.py``.
+        """
+        markers = (
+            path / "settings.json",
+            path / "credentials.json",
+            path / ".credentials.json",
+            path / "projects",
+            path / "sessions",
+        )
+        return any(m.exists() for m in markers)
+
+    @staticmethod
     def _get_profiles_from_filesystem() -> list[tuple[str, str]]:
         """Fallback: scan ~/.claude and ~/.claude-* directories on the filesystem.
 
@@ -76,10 +94,10 @@ class NewSessionPrompt(ModalScreen[dict | None]):
         home = Path.home()
         profiles: list[tuple[str, str]] = []
         base = home / ".claude"
-        if base.is_dir():
+        if base.is_dir() and NewSessionPrompt._is_valid_claude_profile(base):
             profiles.append((str(base), str(base)))
         for d in sorted(home.glob(".claude-*")):
-            if d.is_dir():
+            if d.is_dir() and NewSessionPrompt._is_valid_claude_profile(d):
                 profiles.append((str(d), str(d)))
         return profiles if profiles else [("(default)", "")]
 
