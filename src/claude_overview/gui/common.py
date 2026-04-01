@@ -19,10 +19,10 @@ from claude_overview.state.schema import EffectiveStatus  # noqa: E402
 
 # Map EffectiveStatus to (icon_name, css_class).
 _STATUS_STYLE: dict[EffectiveStatus, tuple[str, str]] = {
-    EffectiveStatus.RUNNING: ("radio-symbolic", "success"),
-    EffectiveStatus.PAUSED: ("radio-symbolic", "accent"),
-    EffectiveStatus.STALE: ("radio-symbolic", "warning"),
-    EffectiveStatus.ENDED: ("radio-symbolic", "dim-label"),
+    EffectiveStatus.RUNNING: ("circle-filled-symbolic", "success"),
+    EffectiveStatus.PAUSED: ("circle-filled-symbolic", "accent"),
+    EffectiveStatus.STALE: ("circle-filled-symbolic", "warning"),
+    EffectiveStatus.ENDED: ("circle-filled-symbolic", "dim-label"),
     EffectiveStatus.UNMANAGED: ("radio-mixed-symbolic", "dim-label"),
 }
 
@@ -132,8 +132,8 @@ def build_minimap(
     da = Gtk.DrawingArea()
     da.set_valign(Gtk.Align.CENTER)
 
-    if not monitors:
-        # Nothing to draw -- make the widget invisible / zero-sized.
+    if not monitors or win_rect is None:
+        # Nothing useful to draw -- hide the widget.
         da.set_size_request(0, 0)
         return da
 
