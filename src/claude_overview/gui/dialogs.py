@@ -10,7 +10,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
-from claude_overview.state.profile import get_default_profile, read_all_profiles
+from claude_overview.state.profile import get_default_profile, scan_profiles
 
 import gi
 
@@ -21,25 +21,8 @@ from gi.repository import Adw, Gio, Gtk  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
-# Profile scanner
+# Profile helpers
 # ---------------------------------------------------------------------------
-
-
-def _is_valid_claude_profile(path: Path) -> bool:
-    """Check whether *path* looks like a real Claude profile directory.
-
-    A valid profile must contain at least one of: ``settings.json``,
-    ``credentials.json``, ``.credentials.json``, a ``projects/`` dir,
-    or a ``sessions/`` dir.
-    """
-    markers = (
-        path / "settings.json",
-        path / "credentials.json",
-        path / ".credentials.json",
-        path / "projects",
-        path / "sessions",
-    )
-    return any(m.exists() for m in markers)
 
 
 def _profile_display_name(full_path: str) -> str:
@@ -49,35 +32,6 @@ def _profile_display_name(full_path: str) -> str:
     ``claude-work``, etc.  The leading dot is stripped for cleanliness.
     """
     return Path(full_path).name.lstrip(".")
-
-
-def _scan_profiles_from_filesystem() -> list[str]:
-    """Fallback: scan ~/.claude and ~/.claude-* directories on the filesystem.
-
-    Used when no profiles are registered in the profile store, so existing
-    users who haven't set up profiles yet still get a working dropdown.
-    """
-    home = Path.home()
-    profiles: list[str] = []
-    base = home / ".claude"
-    if base.is_dir() and _is_valid_claude_profile(base):
-        profiles.append(str(base))
-    for d in sorted(home.glob(".claude-*")):
-        if d.is_dir() and _is_valid_claude_profile(d):
-            profiles.append(str(d))
-    return profiles
-
-
-def _scan_profiles() -> list[str]:
-    """Return a list of validated Claude profile directory paths.
-
-    Prefers profiles registered in the profile store. Falls back to
-    filesystem scanning if the store is empty (backward compatibility).
-    """
-    store_profiles = read_all_profiles()
-    if store_profiles:
-        return [p.claude_config_dir for p in store_profiles]
-    return _scan_profiles_from_filesystem()
 
 
 # ---------------------------------------------------------------------------
@@ -135,7 +89,7 @@ def show_new_session_dialog(
     # Profile dropdown row.
     # _scan_profiles() returns full paths; we show short display names in the
     # dropdown but keep the full paths for the launch callback.
-    profile_paths = _scan_profiles()
+    profile_paths = [p.claude_config_dir for p in scan_profiles()]
     profile_model = Gtk.StringList()
     # First entry is a no-profile sentinel shown as "(default)".
     profile_model.append("(default)")
