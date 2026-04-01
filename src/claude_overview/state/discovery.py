@@ -254,6 +254,7 @@ def discover_unmanaged_sessions(
             "launcher": "unknown",
             "created_at": _epoch_ms_to_iso(entry["started_at"]),
             "state": None,
+            "profile": entry["profile_dir"],
         })
 
     _sort_rows(rows)

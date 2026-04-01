@@ -424,6 +424,8 @@ def adopt_session(row_dict: dict, on_done: Callable[[str], None]) -> None:
         claude=ClaudeInfo(
             name=f"{repo}/{branch}" if repo and branch else session_id[:8],
             transcript_path=str(transcript_path) if transcript_path else None,
+            # Preserve the Claude profile directory so resume sets CLAUDE_CONFIG_DIR.
+            profile=row_dict.get("profile"),
         ),
     )
     write_state(state)
