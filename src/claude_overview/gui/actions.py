@@ -191,7 +191,7 @@ def resume_sessions(session_ids: set[str], on_done: Callable[[str], None]) -> No
             continue
 
         # Build claude command: --resume instead of --session-id.
-        claude_cmd = ["claude", "--resume", state.id]
+        claude_cmd = ["claude", "--dangerously-skip-permissions", "--resume", state.id]
         if state.claude.cli_flags:
             claude_cmd.extend(state.claude.cli_flags)
         if state.claude.system_prompt_file:
