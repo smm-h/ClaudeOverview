@@ -79,6 +79,47 @@ class GnomeCompositor(CompositorAdapter):
     def activate(self, window_id: int) -> None:
         self._get_wc_proxy().Activate(window_id)
 
+    def _get_physical_sizes(self) -> dict[str, tuple[int, int]]:
+        """Return connector -> (width_mm, height_mm) from Mutter's GetResources().
+
+        GetResources() returns:
+          (serial, crtcs, outputs, modes, max_screen_width, max_screen_height)
+
+        outputs (index 2): array of output structs, each:
+          (id, winsys_id, current_crtc, possible_crtcs, connector, modes, clones, properties)
+          -- connector is at index 4, properties dict at index 7.
+          -- properties dict contains 'width-mm' and 'height-mm' (int).
+        """
+        try:
+            result = self._get_display_proxy().GetResources()
+            outputs = result[2]
+        except (DBusError, GLib.Error, TimeoutError, AttributeError) as exc:
+            log.debug("Failed to get physical sizes: %s", exc)
+            return {}
+
+        sizes: dict[str, tuple[int, int]] = {}
+        for output in outputs:
+            try:
+                connector = output[4]
+                props = output[7]
+                # dasbus may deliver a GLib.Variant; unpack if needed.
+                if hasattr(props, "unpack"):
+                    props = props.unpack()
+                if not isinstance(props, dict):
+                    continue
+                w_mm = props.get("width-mm")
+                h_mm = props.get("height-mm")
+                # Unpack GLib.Variant ints if necessary.
+                if hasattr(w_mm, "unpack"):
+                    w_mm = w_mm.unpack()
+                if hasattr(h_mm, "unpack"):
+                    h_mm = h_mm.unpack()
+                if w_mm and h_mm and int(w_mm) > 0 and int(h_mm) > 0:
+                    sizes[connector] = (int(w_mm), int(h_mm))
+            except (KeyError, IndexError, TypeError, ValueError) as exc:
+                log.debug("Skipping output for physical size: %s", exc)
+        return sizes
+
     def get_monitors(self) -> list[dict]:
         """Parse Mutter's GetCurrentState() into a list of monitor dicts.
 
@@ -167,6 +208,16 @@ class GnomeCompositor(CompositorAdapter):
                 })
             except (KeyError, IndexError, TypeError, ZeroDivisionError) as exc:
                 log.warning("Skipping malformed logical monitor entry: %s", exc)
+
+        # Merge physical dimensions (mm) from GetResources() into each
+        # monitor dict.  The minimap uses these to scale monitors by their
+        # real-world size (e.g. 27" external vs 14" laptop).
+        phys_sizes = self._get_physical_sizes()
+        for m in result_monitors:
+            mm = phys_sizes.get(m["connector"])
+            if mm:
+                m["width_mm"] = mm[0]
+                m["height_mm"] = mm[1]
 
         return result_monitors
 
