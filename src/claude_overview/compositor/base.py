@@ -29,6 +29,11 @@ class CompositorAdapter(abc.ABC):
         ...
 
     @abc.abstractmethod
+    def close_window(self, window_id: int) -> None:
+        """Request the compositor to close a window gracefully."""
+        ...
+
+    @abc.abstractmethod
     def get_monitors(self) -> list[dict]:
         """Return logical monitor info.
 

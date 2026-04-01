@@ -79,6 +79,9 @@ class GnomeCompositor(CompositorAdapter):
     def activate(self, window_id: int) -> None:
         self._get_wc_proxy().Activate(window_id)
 
+    def close_window(self, window_id: int) -> None:
+        self._get_wc_proxy().Close(window_id)
+
     def _get_physical_sizes(self) -> dict[str, tuple[int, int]]:
         """Return connector -> (width_mm, height_mm) from Mutter's GetResources().
 
