@@ -13,7 +13,7 @@ from pathlib import Path
 
 
 def parse_proc_stat(pid: int) -> dict | None:
-    """Parse /proc/<pid>/stat and return {pid, comm, ppid}, or None on error.
+    """Parse /proc/<pid>/stat and return {pid, comm, ppid, tty_nr}, or None on error.
 
     The comm field (field 2) is parenthesized and may contain ANY character
     including ')' and spaces. We use rindex(')') to find the rightmost closing
@@ -43,9 +43,22 @@ def parse_proc_stat(pid: int) -> dict | None:
             "pid": int(raw[:lparen].strip()),
             "comm": comm,
             "ppid": int(rest[1]),
+            # tty_nr is field 7 of stat (rest index 4 after comm):
+            # rest[0]=state, rest[1]=ppid, rest[2]=pgrp, rest[3]=session, rest[4]=tty_nr
+            "tty_nr": int(rest[4]) if len(rest) > 4 else 0,
         }
     except (ValueError, IndexError):
         return None
+
+
+def get_tty_nr(pid: int) -> int:
+    """Read the controlling terminal number (tty_nr) from /proc/<pid>/stat.
+
+    Returns the raw tty_nr integer, or 0 if the process has no controlling
+    terminal or if /proc/<pid>/stat cannot be read.
+    """
+    stat = parse_proc_stat(pid)
+    return stat["tty_nr"] if stat else 0
 
 
 def is_pid_alive(pid: int) -> bool:
