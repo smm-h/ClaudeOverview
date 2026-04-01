@@ -81,7 +81,7 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="claude-overview launch",
         description="Launch a new Claude Code session in a terminal window.",
     )
-    p.add_argument("--cwd", required=True, type=Path, help="Working directory for Claude")
+    p.add_argument("--cwd", default=Path(os.getcwd()), type=Path, help="Working directory for Claude")
     p.add_argument("--branch", default=None, help="Git branch (auto-detected if omitted)")
     p.add_argument("--repo", default=None, help="Repo name (auto-detected if omitted)")
     p.add_argument("--name", default=None, help="Display name for the session")
