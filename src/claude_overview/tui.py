@@ -436,7 +436,7 @@ class OverviewApp(App):
                 continue
 
             # Build claude command: --resume instead of --session-id.
-            claude_cmd = ["claude", "--resume", state.id]
+            claude_cmd = ["claude", "--dangerously-skip-permissions", "--resume", state.id]
             if state.claude.cli_flags:
                 claude_cmd.extend(state.claude.cli_flags)
             if state.claude.system_prompt_file:
@@ -444,12 +444,20 @@ class OverviewApp(App):
                 if spf.is_file():
                     claude_cmd.extend(["--append-system-prompt-file", str(spf)])
 
-            # Inject CLAUDE_CONFIG_DIR when resuming with a non-default profile.
+            # Inject CLAUDE_CONFIG_DIR and GH_TOKEN when resuming with a
+            # non-default profile (mirrors actions.py's resume_sessions logic).
             env: dict[str, str] | None = None
             default_config_dir = str(Path.home() / ".claude")
             if state.claude.profile and state.claude.profile != default_config_dir:
                 env = dict(os.environ)
                 env["CLAUDE_CONFIG_DIR"] = state.claude.profile
+                # Resolve GH_TOKEN from the profile's gh_user setting.
+                from claude_overview.state.profile import find_profile_by_config_dir, resolve_gh_token
+                profile = find_profile_by_config_dir(state.claude.profile)
+                if profile:
+                    token = resolve_gh_token(profile)
+                    if token:
+                        env["GH_TOKEN"] = token
 
             # Launch terminal.
             name = state.claude.name or sid[:8]
