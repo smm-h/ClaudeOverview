@@ -231,6 +231,53 @@ def get_default_profile() -> Profile | None:
     return read_profile(config.default_profile)
 
 
+def is_valid_claude_profile(path: Path) -> bool:
+    """Check whether *path* looks like a real Claude config directory.
+
+    A valid profile must contain at least one of: ``settings.json``,
+    ``credentials.json``, ``.credentials.json``, a ``projects/`` dir,
+    or a ``sessions/`` dir.
+    """
+    markers = (
+        path / "settings.json",
+        path / "credentials.json",
+        path / ".credentials.json",
+        path / "projects",
+        path / "sessions",
+    )
+    return any(m.exists() for m in markers)
+
+
+def scan_profiles() -> list[Profile]:
+    """Return all known profiles: from the store first, then filesystem fallback.
+
+    Filesystem fallback scans ``~/.claude`` and ``~/.claude-*`` directories,
+    validates them with :func:`is_valid_claude_profile`, and returns ad-hoc
+    :class:`Profile` objects (name derived from dir name, no ``gh_user``).
+
+    Store profiles take priority -- if a config dir is already registered,
+    it is skipped during the filesystem scan.
+    """
+    store_profiles = read_all_profiles()
+    known_dirs: set[str] = {p.claude_config_dir for p in store_profiles}
+
+    adhoc: list[Profile] = []
+    home = Path.home()
+
+    base = home / ".claude"
+    if base.is_dir() and str(base) not in known_dirs and is_valid_claude_profile(base):
+        adhoc.append(Profile(name=base.name.lstrip("."), claude_config_dir=str(base)))
+
+    for d in sorted(home.glob(".claude-*")):
+        # Skip .claude-common (shared internal dir, not a profile)
+        if d.name == ".claude-common":
+            continue
+        if d.is_dir() and str(d) not in known_dirs and is_valid_claude_profile(d):
+            adhoc.append(Profile(name=d.name.lstrip("."), claude_config_dir=str(d)))
+
+    return store_profiles + adhoc
+
+
 def resolve_gh_token(profile: Profile) -> str | None:
     """Run ``gh auth token --user <gh_user>`` and return the token, or None on failure.
 
