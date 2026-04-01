@@ -77,28 +77,37 @@ def pause_sessions(session_ids: set[str], on_done: Callable[[str], None]) -> Non
             skipped += 1
             continue
 
-        # Capture geometry if compositor is available.
+        # Capture geometry and window ID if compositor is available.
         geometry = None
         geometry_scale = None
+        comp_window_id = None  # compositor stable sequence ID
 
         if has_compositor:
             windows = compositor.list_windows()
-            window_pids = {w["pid"] for w in windows}
-            ancestor_pid = find_terminal_ancestor(pid, window_pids)
-            if ancestor_pid is not None:
-                win = next((w for w in windows if w["pid"] == ancestor_pid), None)
-                if win:
-                    monitor = compositor.infer_monitor(
-                        win["x"], win["y"], win["width"], win["height"],
-                    )
-                    geometry = WindowGeometry(
-                        x=win["x"],
-                        y=win["y"],
-                        width=win["width"],
-                        height=win["height"],
-                        monitor_connector=monitor["connector"] if monitor else "unknown",
-                    )
-                    geometry_scale = monitor["scale"] if monitor else 1.0
+
+            # Try stored window_id first, then PID-based tree walk.
+            win = None
+            if state.window_id is not None:
+                win = next((w for w in windows if w["id"] == state.window_id), None)
+            if win is None:
+                window_pids = {w["pid"] for w in windows}
+                ancestor_pid = find_terminal_ancestor(pid, window_pids)
+                if ancestor_pid is not None:
+                    win = next((w for w in windows if w["pid"] == ancestor_pid), None)
+
+            if win:
+                comp_window_id = win["id"]
+                monitor = compositor.infer_monitor(
+                    win["x"], win["y"], win["width"], win["height"],
+                )
+                geometry = WindowGeometry(
+                    x=win["x"],
+                    y=win["y"],
+                    width=win["width"],
+                    height=win["height"],
+                    monitor_connector=monitor["connector"] if monitor else "unknown",
+                )
+                geometry_scale = monitor["scale"] if monitor else 1.0
 
         # Two-phase state write: keep PID until kill succeeds so we
         # can retry if kill fails.
@@ -112,26 +121,44 @@ def pause_sessions(session_ids: set[str], on_done: Callable[[str], None]) -> Non
         # Phase 1: write PAUSED state but preserve PID.
         write_state(state)
 
-        # Phase 2: kill the process: SIGTERM, wait up to 3s, then SIGKILL.
-        try:
-            os.kill(pid, signal.SIGTERM)
-            for _ in range(30):  # 3 seconds in 100ms steps
-                time.sleep(0.1)
-                if not is_pid_alive(pid):
-                    break
-            else:
-                # Guard: PID may have been reused after SIGTERM killed it.
-                if is_claude_process(pid):
-                    os.kill(pid, signal.SIGKILL)
-                else:
-                    log.warning(
-                        "PID %d is no longer a claude process; skipping SIGKILL", pid,
-                    )
-        except ProcessLookupError:
-            pass  # Already dead
+        # Phase 2: close the window via compositor first, then fall back
+        # to SIGTERM/SIGKILL if that doesn't kill the process.
+        process_dead = False
 
-        # Phase 3: PID is gone, clear it from state.
+        if has_compositor and comp_window_id is not None:
+            try:
+                compositor.close_window(comp_window_id)
+                # Wait up to 3s for the process to die from the window close.
+                for _ in range(30):  # 3 seconds in 100ms steps
+                    time.sleep(0.1)
+                    if not is_pid_alive(pid):
+                        process_dead = True
+                        break
+            except Exception as exc:
+                log.debug("Compositor close_window failed for %d: %s", comp_window_id, exc)
+
+        # Fall back to SIGTERM/SIGKILL if compositor close didn't kill it.
+        if not process_dead and is_pid_alive(pid):
+            try:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(30):  # 3 seconds in 100ms steps
+                    time.sleep(0.1)
+                    if not is_pid_alive(pid):
+                        break
+                else:
+                    # Guard: PID may have been reused after SIGTERM killed it.
+                    if is_claude_process(pid):
+                        os.kill(pid, signal.SIGKILL)
+                    else:
+                        log.warning(
+                            "PID %d is no longer a claude process; skipping SIGKILL", pid,
+                        )
+            except ProcessLookupError:
+                pass  # Already dead
+
+        # Phase 3: PID is gone, clear it and window_id from state.
         state.pid = None
+        state.window_id = None
         write_state(state)
 
         paused += 1
@@ -417,11 +444,34 @@ def adopt_session(row_dict: dict, on_done: Callable[[str], None]) -> None:
     # Find transcript for this session.
     transcript_path = resolve_transcript_path(session_id)
 
+    # Try to find the compositor window for this session so we can store
+    # its stable sequence ID for reliable future matching.
+    window_id = None
+    pid = row_dict.get("pid")
+    if pid is not None:
+        try:
+            compositor = GnomeCompositor()
+            if compositor.is_available():
+                windows = compositor.list_windows()
+                window_pids = {w["pid"] for w in windows}
+                # Direct PID match first, then walk up the process tree.
+                if pid in window_pids:
+                    ancestor_pid = pid
+                else:
+                    ancestor_pid = find_terminal_ancestor(pid, window_pids)
+                if ancestor_pid is not None:
+                    win = next((w for w in windows if w["pid"] == ancestor_pid), None)
+                    if win:
+                        window_id = win["id"]
+        except Exception as exc:
+            log.debug("Could not determine window_id during adoption: %s", exc)
+
     ensure_sessions_dir()
     state = SessionState(
         id=session_id,
         status=StoredStatus.ACTIVE,
-        pid=row_dict.get("pid"),
+        pid=pid,
+        window_id=window_id,
         created_at=row_dict.get("created_at", ""),
         launcher=LauncherInfo(tool="unknown"),
         project=ProjectInfo(
