@@ -29,14 +29,13 @@ from claude_overview.state.discovery import (  # noqa: E402
     discover_managed_sessions,
     discover_unmanaged_sessions,
 )
-from claude_overview.process.tree import find_terminal_ancestor, get_tty_nr  # noqa: E402
+from claude_overview.process.tree import find_claude_processes, find_terminal_ancestor, get_tty_nr  # noqa: E402
 from claude_overview.state.schema import EffectiveStatus, SessionState  # noqa: E402
 
 log = logging.getLogger(__name__)
 
-# Refresh intervals in seconds.
-_MANAGED_REFRESH_INTERVAL = 5
-_ORPHAN_SCAN_INTERVAL = 30
+# Unified scan interval in seconds.
+_SCAN_INTERVAL = 2
 
 
 class OverviewWindow(Adw.ApplicationWindow):
@@ -51,17 +50,11 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._managed_pids: set[int] = set()
         self._show_ended: bool = False
 
-        # Timer source IDs for cancellation.
-        self._managed_timer_id: int = 0
-        self._orphan_timer_id: int = 0
+        # Timer source ID for cancellation.
+        self._scan_timer_id: int = 0
 
-        # Race guards: prevent overlapping discovery threads.
+        # Race guard: prevent overlapping discovery threads.
         self._refresh_in_flight: bool = False
-        self._orphan_scan_in_flight: bool = False
-
-        # True until the first managed scan completes; triggers an immediate
-        # orphan scan at startup instead of waiting for the 30-second timer.
-        self._initial_managed_scan_pending: bool = True
 
         # Track the currently selected session ID for selection preservation.
         self._selected_session_id: str | None = None
@@ -849,13 +842,10 @@ class OverviewWindow(Adw.ApplicationWindow):
     # -- M1: Timer cleanup on window close -------------------------------------
 
     def _on_window_destroy(self, _widget: Gtk.Widget) -> None:
-        """Cancel periodic timers so callbacks don't fire after teardown."""
-        if self._managed_timer_id:
-            GLib.source_remove(self._managed_timer_id)
-            self._managed_timer_id = 0
-        if self._orphan_timer_id:
-            GLib.source_remove(self._orphan_timer_id)
-            self._orphan_timer_id = 0
+        """Cancel periodic timer so callbacks don't fire after teardown."""
+        if self._scan_timer_id:
+            GLib.source_remove(self._scan_timer_id)
+            self._scan_timer_id = 0
 
     # -- Phase 3: Session actions (pause, resume, focus, delete, adopt) -------
 
@@ -1097,75 +1087,18 @@ class OverviewWindow(Adw.ApplicationWindow):
         if self._ctx_row_dict is not None:
             self._on_detail_action(detail_name, self._ctx_row_dict)
 
-    # -- Phase 1.5: Periodic timers -------------------------------------------
+    # -- Periodic scan timer ---------------------------------------------------
 
     def _start_timers(self) -> None:
-        """Set up periodic refresh timers for managed and orphan scanning."""
-        self._managed_timer_id = GLib.timeout_add_seconds(
-            _MANAGED_REFRESH_INTERVAL, self._on_managed_timer
-        )
-        self._orphan_timer_id = GLib.timeout_add_seconds(
-            _ORPHAN_SCAN_INTERVAL, self._on_orphan_timer
+        """Set up the unified scan timer."""
+        self._scan_timer_id = GLib.timeout_add_seconds(
+            _SCAN_INTERVAL, self._on_scan_timer
         )
 
-    def _on_managed_timer(self) -> bool:
-        """Timer callback: re-discover managed sessions every N seconds."""
+    def _on_scan_timer(self) -> bool:
+        """Single timer: process scan -> status update -> orphan detection -> adopt."""
         self._populate_sessions()
         return True  # keep the timer alive
-
-    def _on_orphan_timer(self) -> bool:
-        """Timer callback: scan for orphan/unmanaged sessions periodically."""
-        self._scan_orphans()
-        return True  # keep the timer alive
-
-    def _scan_orphans(self) -> None:
-        """Spawn a background thread to discover unmanaged sessions."""
-        if self._orphan_scan_in_flight:
-            return
-        self._orphan_scan_in_flight = True
-
-        # Snapshot current managed sets so the thread reads consistent data.
-        sids = self._managed_session_ids.copy()
-        pids = self._managed_pids.copy()
-
-        def _discover() -> None:
-            unmanaged = discover_unmanaged_sessions(sids, pids)
-            GLib.idle_add(self._on_orphans_discovered, unmanaged)
-
-        threading.Thread(target=_discover, daemon=True).start()
-
-    def _on_orphans_discovered(self, unmanaged_rows: list[dict]) -> bool:
-        """Auto-adopt newly-discovered unmanaged sessions.
-
-        Instead of showing unmanaged rows in the sidebar and waiting for
-        manual adoption, each orphan is adopted immediately in a background
-        thread.  The adopted sessions will appear as managed on the next
-        5-second managed refresh cycle.
-
-        Returns False so GLib.idle_add does not reschedule.
-        """
-        self._orphan_scan_in_flight = False
-
-        if not unmanaged_rows:
-            return False
-
-        # Adopt every discovered orphan in a single background thread.
-        def _adopt_all() -> None:
-            adopted = 0
-            for row_dict in unmanaged_rows:
-                try:
-                    gui_actions.adopt_session(row_dict, lambda _msg: None)
-                    adopted += 1
-                except Exception:
-                    log.exception(
-                        "Auto-adopt failed for session %s",
-                        row_dict.get("id", "?")[:8],
-                    )
-            if adopted:
-                GLib.idle_add(self._on_auto_adopt_done, adopted)
-
-        threading.Thread(target=_adopt_all, daemon=True).start()
-        return False
 
     def _on_auto_adopt_done(self, count: int) -> bool:
         """Refresh the managed list after auto-adopting orphan sessions.
@@ -1179,13 +1112,29 @@ class OverviewWindow(Adw.ApplicationWindow):
     # -- Session discovery (runs in background thread) -------------------------
 
     def _populate_sessions(self) -> None:
-        """Kick off managed-session discovery in a background thread."""
+        """Kick off unified discovery in a background thread.
+
+        Flow: process scan -> managed discovery -> orphan detection -> callback.
+        """
         if self._refresh_in_flight:
             return
         self._refresh_in_flight = True
 
         def _discover() -> None:
-            rows, sids, pids = discover_managed_sessions()
+            # Cheap /proc scan for all running Claude processes.
+            running_claude = find_claude_processes()
+            running_pids = {pid for pid, _cwd in running_claude}
+
+            # Managed session discovery with pre-scanned PIDs.
+            rows, sids, pids = discover_managed_sessions(running_pids)
+
+            # Detect unrecognized PIDs and discover unmanaged sessions.
+            unrecognized = running_pids - pids
+            unmanaged_rows: list[dict] = []
+            if unrecognized:
+                unmanaged_rows = discover_unmanaged_sessions(
+                    sids, pids, running_pids, running_claude,
+                )
 
             # Fetch compositor data for minimap rendering.
             monitors: list[dict] = []
@@ -1203,7 +1152,8 @@ class OverviewWindow(Adw.ApplicationWindow):
 
             # Hand results back to the GTK main thread.
             GLib.idle_add(
-                self._on_sessions_discovered, rows, sids, pids, monitors, windows,
+                self._on_sessions_discovered,
+                rows, sids, pids, unmanaged_rows, monitors, windows,
             )
 
         thread = threading.Thread(target=_discover, daemon=True)
@@ -1214,11 +1164,13 @@ class OverviewWindow(Adw.ApplicationWindow):
         rows: list[dict],
         managed_session_ids: set[str],
         managed_pids: set[int],
+        unmanaged_rows: list[dict],
         monitors: list[dict],
         windows: list[dict],
     ) -> bool:
         """Callback invoked on the main thread with discovery results.
 
+        Merges managed + unmanaged rows and auto-adopts any orphans.
         Returns False so GLib.idle_add does not reschedule.
         """
         self._refresh_in_flight = False
@@ -1227,20 +1179,27 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._monitors = monitors
         self._window_list = windows
 
-        # Preserve any existing unmanaged rows (they come from orphan scans).
-        unmanaged = [
-            r for r in self._all_rows if r["status"] is EffectiveStatus.UNMANAGED
-        ]
-        self._all_rows = rows + unmanaged
+        self._all_rows = rows + unmanaged_rows
         _sort_rows(self._all_rows)
         self._rebuild_list()
 
-        # On the first managed scan completion, kick off an immediate orphan
-        # scan so unmanaged sessions appear right away instead of waiting
-        # for the 30-second timer tick.
-        if self._initial_managed_scan_pending:
-            self._initial_managed_scan_pending = False
-            self._scan_orphans()
+        # Auto-adopt any unmanaged sessions in a background thread.
+        if unmanaged_rows:
+            def _adopt_all() -> None:
+                adopted = 0
+                for row_dict in unmanaged_rows:
+                    try:
+                        gui_actions.adopt_session(row_dict, lambda _msg: None)
+                        adopted += 1
+                    except Exception:
+                        log.exception(
+                            "Auto-adopt failed for session %s",
+                            row_dict.get("id", "?")[:8],
+                        )
+                if adopted:
+                    GLib.idle_add(self._on_auto_adopt_done, adopted)
+
+            threading.Thread(target=_adopt_all, daemon=True).start()
 
         return False  # do not reschedule
 
