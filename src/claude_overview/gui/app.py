@@ -151,7 +151,8 @@ class OverviewWindow(Adw.ApplicationWindow):
             tooltip_text="Main menu",
             primary=True,
         )
-        menu_btn.set_menu_model(primary_menu)
+        popover = Gtk.PopoverMenu.new_from_model(primary_menu)
+        menu_btn.set_popover(popover)
         content_header.pack_end(menu_btn)
 
         self._empty_status = Adw.StatusPage(
