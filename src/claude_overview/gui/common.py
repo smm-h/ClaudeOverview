@@ -140,52 +140,104 @@ def build_minimap(
     da.set_size_request(_MINIMAP_WIDTH, _MINIMAP_HEIGHT)
 
     # When physical monitor sizes (mm) are available, use them so that a
-    # 27" external monitor looks bigger than a 14" laptop in the minimap.
-    # Strategy: compute an average mm-per-logical-px scale from all monitors
-    # that have physical data, then map ALL coordinates (positions, sizes,
-    # window rect) through that uniform scale.  Monitor widths/heights are
-    # overridden with their actual mm values, giving visually correct
-    # relative sizes.  Using a single avg_scale for positions keeps the
-    # layout consistent (no gaps/overlaps) even though individual monitors
-    # have different DPI.
-    has_mm = any(m.get("width_mm") for m in monitors)
+    # 27" external monitor looks visually bigger than a 14" laptop.
+    # We rebuild positions edge-to-edge in mm space: each monitor keeps
+    # its mm width/height, and its position is computed so that edges
+    # that were adjacent in logical space remain adjacent in mm space.
+    # Window rects are mapped proportionally within their host monitor.
+    has_mm = all(m.get("width_mm") and m.get("height_mm") for m in monitors)
     if has_mm:
-        mm_scales = [
-            m["width_mm"] / m["width"]
-            for m in monitors
-            if m.get("width_mm") and m["width"]
-        ]
-        avg_scale_mm = sum(mm_scales) / len(mm_scales) if mm_scales else 1.0
-
-        # Build monitor rects in mm-space.
-        monitor_rects = []
+        # Build per-monitor mm_per_px ratios for proportional window mapping.
+        mm_info: list[dict] = []
         for m in monitors:
-            mm_x = m["x"] * avg_scale_mm
-            mm_y = m["y"] * avg_scale_mm
-            mm_w = m.get("width_mm", m["width"] * avg_scale_mm)
-            mm_h = m.get("height_mm", m["height"] * avg_scale_mm)
-            monitor_rects.append((mm_x, mm_y, mm_w, mm_h))
+            mm_info.append({
+                "lx": m["x"], "ly": m["y"],
+                "lw": m["width"], "lh": m["height"],
+                "pw": m["width_mm"], "ph": m["height_mm"],
+                "sx": m["width_mm"] / m["width"],
+                "sy": m["height_mm"] / m["height"],
+            })
 
-        # Window rect also maps through the same uniform scale.
+        # Rebuild positions: for each monitor, find which logical edge
+        # it shares with another monitor and compute mm offset from that
+        # neighbor's mm edge.  Sort by logical position so we process
+        # top-left first and accumulate outward.
+        mm_info.sort(key=lambda mi: (mi["ly"], mi["lx"]))
+        mm_pos: list[tuple[float, float]] = [(0.0, 0.0)] * len(mm_info)
+        placed = {0}
+        mm_pos[0] = (0.0, 0.0)
+        for i in range(len(mm_info)):
+            if i in placed:
+                continue
+            mi = mm_info[i]
+            for j in placed:
+                mj = mm_info[j]
+                # Check if mi is directly below mj.
+                if (abs(mi["ly"] - (mj["ly"] + mj["lh"])) < 2
+                        and abs(mi["lx"] - mj["lx"]) < mi["lw"]):
+                    mm_pos[i] = (mm_pos[j][0], mm_pos[j][1] + mj["ph"])
+                    placed.add(i)
+                    break
+                # Check if mi is directly right of mj.
+                if (abs(mi["lx"] - (mj["lx"] + mj["lw"])) < 2
+                        and abs(mi["ly"] - mj["ly"]) < mi["lh"]):
+                    mm_pos[i] = (mm_pos[j][0] + mj["pw"], mm_pos[j][1])
+                    placed.add(i)
+                    break
+                # Check if mi is directly above mj.
+                if (abs(mj["ly"] - (mi["ly"] + mi["lh"])) < 2
+                        and abs(mi["lx"] - mj["lx"]) < mi["lw"]):
+                    mm_pos[i] = (mm_pos[j][0], mm_pos[j][1] - mi["ph"])
+                    placed.add(i)
+                    break
+                # Check if mi is directly left of mj.
+                if (abs(mj["lx"] - (mi["lx"] + mi["lw"])) < 2
+                        and abs(mi["ly"] - mj["ly"]) < mi["lh"]):
+                    mm_pos[i] = (mm_pos[j][0] - mi["pw"], mm_pos[j][1])
+                    placed.add(i)
+                    break
+            if i not in placed:
+                # Fallback: use avg scale for unplaceable monitors.
+                avg_sx = sum(mi["sx"] for mi in mm_info) / len(mm_info)
+                mm_pos[i] = (mi["lx"] * avg_sx, mi["ly"] * avg_sx)
+                placed.add(i)
+
+        monitor_rects = [
+            (mm_pos[i][0], mm_pos[i][1], mm_info[i]["pw"], mm_info[i]["ph"])
+            for i in range(len(mm_info))
+        ]
+
+        # Map window rect proportionally within its host monitor.
+        wr = None
         if win_rect is not None:
-            wr = (
-                win_rect["x"] * avg_scale_mm,
-                win_rect["y"] * avg_scale_mm,
-                win_rect["width"] * avg_scale_mm,
-                win_rect["height"] * avg_scale_mm,
-            )
-        else:
-            wr = None
+            wcx = win_rect["x"] + win_rect["width"] / 2
+            wcy = win_rect["y"] + win_rect["height"] / 2
+            for i, mi in enumerate(mm_info):
+                if (mi["lx"] <= wcx < mi["lx"] + mi["lw"]
+                        and mi["ly"] <= wcy < mi["ly"] + mi["lh"]):
+                    wr = (
+                        mm_pos[i][0] + (win_rect["x"] - mi["lx"]) * mi["sx"],
+                        mm_pos[i][1] + (win_rect["y"] - mi["ly"]) * mi["sy"],
+                        win_rect["width"] * mi["sx"],
+                        win_rect["height"] * mi["sy"],
+                    )
+                    break
+            if wr is None:
+                # Window not inside any monitor -- use first monitor's scale.
+                s = mm_info[0]["sx"]
+                wr = (
+                    win_rect["x"] * s, win_rect["y"] * s,
+                    win_rect["width"] * s, win_rect["height"] * s,
+                )
     else:
         # Fallback: use logical pixel dimensions directly.
         monitor_rects = [
             (m["x"], m["y"], m["width"], m["height"]) for m in monitors
         ]
         wr = (
-            (win_rect["x"], win_rect["y"], win_rect["width"], win_rect["height"])
-            if win_rect is not None
-            else None
-        )
+            win_rect["x"], win_rect["y"],
+            win_rect["width"], win_rect["height"],
+        ) if win_rect is not None else None
 
     # Pre-compute the bounding box of the entire layout so the draw
     # callback can scale everything to fit.
