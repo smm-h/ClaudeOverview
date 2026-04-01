@@ -237,6 +237,7 @@ class SessionState:
     id: str = ""
     status: StoredStatus = StoredStatus.ACTIVE
     pid: int | None = None
+    window_id: int | None = None  # compositor's stable sequence ID for the session's window
     created_at: str = ""
     ended_at: str | None = None
     launcher: LauncherInfo = field(default_factory=LauncherInfo)
@@ -254,6 +255,7 @@ class SessionState:
             "id": self.id,
             "status": self.status.value,
             "pid": self.pid,
+            "window_id": self.window_id,
             "created_at": self.created_at,
             "ended_at": self.ended_at,
             "launcher": self.launcher.to_dict(),
@@ -293,6 +295,7 @@ class SessionState:
             id=data.get("id", ""),
             status=status,
             pid=data.get("pid"),
+            window_id=data.get("window_id"),
             created_at=data.get("created_at", ""),
             ended_at=data.get("ended_at"),
             launcher=LauncherInfo.from_dict(data.get("launcher", {})),
