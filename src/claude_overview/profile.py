@@ -16,6 +16,7 @@ import orjson
 from claude_overview.state.profile import (
     SHARED_DIR,
     Profile,
+    _atomic_write,
     delete_profile,
     read_all_profiles,
     read_config,
@@ -191,35 +192,50 @@ def _sync_settings_hooks(config_dir: Path) -> list[str]:
     except Exception:
         return [f"settings.json: WARNING -- failed to parse, skipping"]
 
-    old_prefix = str(Path.home() / ".claude-common" / "scripts") + "/"
-    new_prefix = str(SHARED_DIR / "scripts") + "/"
-
-    if old_prefix == new_prefix:
-        return []
+    # Check for both expanded and tilde-prefixed old paths, since Claude Code
+    # stores hook commands with literal tildes in settings.json.
+    old_prefixes = [
+        str(Path.home() / ".claude-common" / "scripts") + "/",
+        "~/.claude-common/scripts/",
+    ]
+    new_prefix = "~/.betterclaude/shared/scripts/"
 
     actions: list[str] = []
     changed = False
 
-    # Hook entries live under top-level keys like "hooks" -> {event -> [{command, ...}]}
+    # Hook structure: "hooks" -> {event -> [{matcher, hooks: [{type, command}]}]}
+    # The outer list contains matcher objects, each with an inner "hooks" array
+    # holding the actual command entries.
     hooks = data.get("hooks")
     if not isinstance(hooks, dict):
         return []
 
-    for event_name, hook_list in hooks.items():
-        if not isinstance(hook_list, list):
+    for event_name, matcher_list in hooks.items():
+        if not isinstance(matcher_list, list):
             continue
-        for hook in hook_list:
-            if not isinstance(hook, dict):
+        for matcher in matcher_list:
+            if not isinstance(matcher, dict):
                 continue
-            cmd = hook.get("command")
-            if isinstance(cmd, str) and old_prefix in cmd:
-                hook["command"] = cmd.replace(old_prefix, new_prefix)
-                actions.append(f"settings.json: updated hook path in {event_name}")
-                changed = True
+            inner_hooks = matcher.get("hooks")
+            if not isinstance(inner_hooks, list):
+                continue
+            for inner_hook in inner_hooks:
+                if not isinstance(inner_hook, dict):
+                    continue
+                cmd = inner_hook.get("command")
+                if not isinstance(cmd, str):
+                    continue
+                for old_prefix in old_prefixes:
+                    if old_prefix in cmd:
+                        inner_hook["command"] = cmd.replace(old_prefix, new_prefix)
+                        actions.append(f"settings.json: updated hook path in {event_name}")
+                        changed = True
+                        break
 
     if changed:
-        settings_path.write_bytes(
-            orjson.dumps(data, option=orjson.OPT_INDENT_2)
+        _atomic_write(
+            settings_path,
+            orjson.dumps(data, option=orjson.OPT_INDENT_2),
         )
 
     return actions
