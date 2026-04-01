@@ -29,7 +29,7 @@ from claude_overview.state.discovery import (  # noqa: E402
     discover_managed_sessions,
     discover_unmanaged_sessions,
 )
-from claude_overview.process.tree import find_terminal_ancestor  # noqa: E402
+from claude_overview.process.tree import find_terminal_ancestor, get_tty_nr  # noqa: E402
 from claude_overview.state.schema import EffectiveStatus, SessionState  # noqa: E402
 
 log = logging.getLogger(__name__)
@@ -79,6 +79,9 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Compositor data cached by _populate_sessions for minimap rendering.
         self._monitors: list[dict] = []
         self._window_list: list[dict] = []
+        # Precomputed session_id -> window dict, built once per _rebuild_list
+        # cycle by _build_window_assignments to handle PTY-based disambiguation.
+        self._window_assignments: dict[str, dict] = {}
 
         # Selection mode state: when True, rows show checkboxes for
         # multi-select and the content pane shows a bulk action bar.
@@ -1258,6 +1261,10 @@ class OverviewWindow(Adw.ApplicationWindow):
         while (child := self._session_list.get_row_at_index(0)) is not None:
             self._session_list.remove(child)
 
+        # Precompute window assignments for all RUNNING sessions so that
+        # PTY-based disambiguation can see all sessions at once.
+        self._window_assignments = self._build_window_assignments()
+
         home = os.path.expanduser("~")
 
         for row_dict in self._all_rows:
@@ -1345,13 +1352,143 @@ class OverviewWindow(Adw.ApplicationWindow):
 
     # -- Minimap helpers --------------------------------------------------------
 
+    def _build_window_assignments(self) -> dict[str, dict]:
+        """Precompute session_id -> window dict for all RUNNING sessions.
+
+        Handles the case where multiple sessions share a terminal emulator
+        PID (e.g. Ptyxis) by using each session's controlling PTY (tty_nr)
+        to create deterministic 1:1 assignments.
+
+        Strategy priority per session:
+          1. Stored window_id (compositor stable sequence)
+          2. wm_class match (unique per ClaudeOverview-launched session)
+          3. PID-based ancestor lookup, with PTY-based disambiguation when
+             the ancestor owns multiple windows
+        """
+        assignments: dict[str, dict] = {}
+
+        if not self._window_list:
+            return assignments
+
+        # Index windows by stable sequence ID for fast lookup.
+        window_by_id: dict[int, dict] = {w["id"]: w for w in self._window_list}
+
+        # Index windows by owning PID (one PID may own multiple windows).
+        window_by_pid: dict[int, list[dict]] = {}
+        for w in self._window_list:
+            wpid = w.get("pid")
+            if wpid:
+                window_by_pid.setdefault(wpid, []).append(w)
+
+        # Set of window PIDs for find_terminal_ancestor calls.
+        window_pid_set = set(window_by_pid.keys())
+
+        # Collect RUNNING sessions that need PID-based resolution,
+        # grouped by their terminal ancestor PID.
+        # Key: ancestor_pid, Value: list of (session_id, claude_pid) tuples.
+        ancestor_groups: dict[int, list[tuple[str, int]]] = {}
+
+        # Set of already-claimed window IDs (prevent double-assignment).
+        claimed_window_ids: set[int] = set()
+
+        for row_dict in self._all_rows:
+            if row_dict["status"] is not EffectiveStatus.RUNNING:
+                continue
+
+            sid = row_dict["id"]
+            pid = row_dict.get("pid")
+            if not pid:
+                continue
+
+            # Strategy 1: stored window_id.
+            state: SessionState | None = row_dict.get("state")
+            if state and state.window_id is not None:
+                win = window_by_id.get(state.window_id)
+                if win:
+                    assignments[sid] = win
+                    claimed_window_ids.add(win["id"])
+                    continue
+
+            # Strategy 2: wm_class match.
+            short_id = sid.replace("-", "")[:8]
+            expected_wm_class = f"org.betterclaude.Session.s{short_id}"
+            wm_match = None
+            for w in self._window_list:
+                if w.get("wm_class") == expected_wm_class:
+                    wm_match = w
+                    break
+            if wm_match:
+                assignments[sid] = wm_match
+                claimed_window_ids.add(wm_match["id"])
+                continue
+
+            # Strategy 3: PID-based -- defer to ancestor grouping.
+            # Direct PID match first.
+            if pid in window_pid_set:
+                ancestor_pid = pid
+            else:
+                ancestor_pid = find_terminal_ancestor(pid, window_pid_set)
+
+            if ancestor_pid is not None:
+                ancestor_groups.setdefault(ancestor_pid, []).append((sid, pid))
+
+        # Resolve ancestor groups: for each terminal PID, assign its
+        # windows to the sessions that descend from it.
+        for ancestor_pid, sessions in ancestor_groups.items():
+            # Get unclaimed windows for this ancestor.
+            all_wins = window_by_pid.get(ancestor_pid, [])
+            available_wins = [w for w in all_wins if w["id"] not in claimed_window_ids]
+
+            if not available_wins:
+                continue
+
+            if len(sessions) == 1:
+                # Only one session -- take the first available window.
+                win = available_wins[0]
+                assignments[sessions[0][0]] = win
+                claimed_window_ids.add(win["id"])
+                continue
+
+            if len(available_wins) == 1:
+                # Multiple sessions but only one window -- ambiguous.
+                # Fall back to title matching, then first match.
+                win = available_wins[0]
+                for sid, _ in sessions:
+                    # Only assign to first; rest get nothing (avoid duplicates).
+                    if sid not in assignments:
+                        assignments[sid] = win
+                        claimed_window_ids.add(win["id"])
+                        break
+                continue
+
+            # Multiple sessions AND multiple windows: use PTY-based
+            # disambiguation. Each Claude process has a different tty_nr
+            # (different PTY slave), so sorting by tty_nr and by window
+            # stable ID produces a deterministic, distinct assignment.
+            sessions_with_tty = [
+                (sid, cpid, get_tty_nr(cpid)) for sid, cpid in sessions
+            ]
+            # Sort sessions by tty_nr (ascending); sessions with tty_nr=0
+            # (unreadable) sort first and get lowest-ID windows.
+            sessions_with_tty.sort(key=lambda t: t[2])
+            # Sort windows by stable sequence ID (ascending).
+            available_wins.sort(key=lambda w: w["id"])
+
+            for i, (sid, _, _tty) in enumerate(sessions_with_tty):
+                if i < len(available_wins):
+                    win = available_wins[i]
+                    assignments[sid] = win
+                    claimed_window_ids.add(win["id"])
+
+        return assignments
+
     def _get_window_rect_for_session(self, row_dict: dict) -> dict | None:
         """Return a logical-pixel window rect for a session, or None.
 
-        For RUNNING sessions: find the terminal window by wm_class matching
-        first (unique per session), then fall back to PID-based tree walking.
-        For PAUSED sessions: use the saved pause_resume geometry.
-        For all others: return None (no window highlight).
+        For RUNNING sessions: uses the precomputed _window_assignments dict
+        (built by _build_window_assignments at the start of each rebuild cycle).
+        For PAUSED sessions: uses the saved pause_resume geometry.
+        For all others: returns None (no window highlight).
         """
         status = row_dict["status"]
 
@@ -1373,71 +1510,7 @@ class OverviewWindow(Adw.ApplicationWindow):
         if status is not EffectiveStatus.RUNNING:
             return None
 
-        pid = row_dict.get("pid")
-        if not pid or not self._window_list:
-            return None
-
-        win = None
-
-        # Strategy 1: match by stored window_id (compositor's stable sequence).
-        # Most reliable for adopted sessions where we captured the ID.
-        state = row_dict.get("state")
-        if state and state.window_id is not None:
-            for w in self._window_list:
-                if w.get("id") == state.window_id:
-                    win = w
-                    break
-
-        # Strategy 2: match by wm_class (unique per ClaudeOverview-launched session).
-        # Ptyxis sets wm_class to "org.betterclaude.Session.s{first 8 hex chars, no hyphens}".
-        if win is None:
-            short_id = row_dict["id"].replace("-", "")[:8]
-            expected_wm_class = f"org.betterclaude.Session.s{short_id}"
-            for w in self._window_list:
-                if w.get("wm_class") == expected_wm_class:
-                    win = w
-                    break
-
-        # Strategy 3: fall back to PID-based lookup (for sessions not launched
-        # by ClaudeOverview, or when wm_class doesn't match).
-        if win is None:
-            # Build PID -> list[window] mapping (one PID can own multiple windows,
-            # e.g. Ptyxis with multiple terminal windows).
-            window_by_pid: dict[int, list[dict]] = {}
-            for w in self._window_list:
-                wpid = w.get("pid")
-                if wpid:
-                    window_by_pid.setdefault(wpid, []).append(w)
-
-            # Direct match: session PID owns a window.
-            wins = window_by_pid.get(pid)
-            if wins is None:
-                # Walk up the process tree to find the terminal ancestor.
-                ancestor_pid = find_terminal_ancestor(pid, set(window_by_pid.keys()))
-                if ancestor_pid is not None:
-                    wins = window_by_pid.get(ancestor_pid)
-
-            if wins is not None:
-                if len(wins) == 1:
-                    win = wins[0]
-                else:
-                    # Multiple windows for the same terminal PID -- try to
-                    # disambiguate by checking window title against the
-                    # session's cwd basename or name.
-                    cwd_basename = os.path.basename(row_dict.get("directory", ""))
-                    session_name = row_dict.get("name", "")
-                    for w in wins:
-                        title = w.get("title", "")
-                        if cwd_basename and cwd_basename in title:
-                            win = w
-                            break
-                        if session_name and session_name in title:
-                            win = w
-                            break
-                    # If no title match, fall back to first window.
-                    if win is None:
-                        win = wins[0]
-
+        win = self._window_assignments.get(row_dict["id"])
         if win is None:
             return None
 
