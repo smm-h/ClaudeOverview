@@ -1379,16 +1379,26 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         win = None
 
-        # Strategy 1: match by wm_class (unique per ClaudeOverview-launched session).
-        # Ptyxis sets wm_class to "org.betterclaude.Session.s{first 8 hex chars, no hyphens}".
-        short_id = row_dict["id"].replace("-", "")[:8]
-        expected_wm_class = f"org.betterclaude.Session.s{short_id}"
-        for w in self._window_list:
-            if w.get("wm_class") == expected_wm_class:
-                win = w
-                break
+        # Strategy 1: match by stored window_id (compositor's stable sequence).
+        # Most reliable for adopted sessions where we captured the ID.
+        state = row_dict.get("state")
+        if state and state.window_id is not None:
+            for w in self._window_list:
+                if w.get("id") == state.window_id:
+                    win = w
+                    break
 
-        # Strategy 2: fall back to PID-based lookup (for sessions not launched
+        # Strategy 2: match by wm_class (unique per ClaudeOverview-launched session).
+        # Ptyxis sets wm_class to "org.betterclaude.Session.s{first 8 hex chars, no hyphens}".
+        if win is None:
+            short_id = row_dict["id"].replace("-", "")[:8]
+            expected_wm_class = f"org.betterclaude.Session.s{short_id}"
+            for w in self._window_list:
+                if w.get("wm_class") == expected_wm_class:
+                    win = w
+                    break
+
+        # Strategy 3: fall back to PID-based lookup (for sessions not launched
         # by ClaudeOverview, or when wm_class doesn't match).
         if win is None:
             # Build PID -> list[window] mapping (one PID can own multiple windows,
