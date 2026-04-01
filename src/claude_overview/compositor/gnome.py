@@ -1,8 +1,8 @@
 """GNOME Wayland compositor adapter using dasbus.
 
 Talks to two DBus interfaces:
-  1. window-calls extension (org.gnome.Shell.Extensions.Windows) -- list, move,
-     resize, and focus windows.
+  1. claude-overview extension (org.gnome.Shell.Extensions.ClaudeOverview) --
+     list, move, resize, and focus windows.
   2. Mutter DisplayConfig (org.gnome.Mutter.DisplayConfig) -- monitor layout.
 """
 
@@ -21,11 +21,11 @@ log = logging.getLogger(__name__)
 
 
 class GnomeCompositor(CompositorAdapter):
-    """GNOME Wayland compositor adapter using the window-calls extension and Mutter."""
+    """GNOME Wayland compositor adapter using the claude-overview extension and Mutter."""
 
     def __init__(self) -> None:
         self._bus = SessionMessageBus()
-        self._wc_proxy = None  # lazy init for window-calls extension
+        self._wc_proxy = None  # lazy init for claude-overview extension
         self._display_proxy = None  # lazy init for Mutter DisplayConfig
         self._available: bool | None = None  # cached availability check
 
@@ -34,11 +34,11 @@ class GnomeCompositor(CompositorAdapter):
     # ------------------------------------------------------------------
 
     def _get_wc_proxy(self):
-        """Get or create the window-calls extension DBus proxy."""
+        """Get or create the claude-overview extension DBus proxy."""
         if self._wc_proxy is None:
             self._wc_proxy = self._bus.get_proxy(
                 "org.gnome.Shell",
-                "/org/gnome/Shell/Extensions/Windows",
+                "/org/gnome/Shell/Extensions/ClaudeOverview",
             )
         return self._wc_proxy
 

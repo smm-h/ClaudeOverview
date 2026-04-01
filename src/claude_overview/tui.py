@@ -127,7 +127,7 @@ class OverviewApp(App):
         if not shutil.which("ptyxis"):
             warnings.append("ptyxis not in PATH")
 
-        # Check window-calls extension (best-effort).
+        # Check claude-overview extension (best-effort).
         try:
             import subprocess
 
@@ -137,10 +137,10 @@ class OverviewApp(App):
                 text=True,
                 timeout=3,
             )
-            if "window-calls@domandoman.xyz" not in result.stdout:
-                warnings.append("window-calls extension missing")
+            if "claude-overview@smmh.dev" not in result.stdout:
+                warnings.append("claude-overview extension missing")
         except Exception:
-            warnings.append("cannot check window-calls extension")
+            warnings.append("cannot check claude-overview extension")
 
         if warnings:
             self.call_from_thread(
@@ -376,7 +376,7 @@ class OverviewApp(App):
         if skipped:
             msg_parts.append(f"Skipped {skipped} (not running).")
         if not has_compositor and paused > 0:
-            msg_parts.append("(geometry not saved -- window-calls extension missing)")
+            msg_parts.append("(geometry not saved -- claude-overview extension missing)")
 
         self.call_from_thread(self.set_status, " ".join(msg_parts))
         self.call_from_thread(self.action_refresh_table)

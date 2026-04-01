@@ -353,18 +353,18 @@ class OverviewWindow(Adw.ApplicationWindow):
         def _worker() -> None:
             from claude_overview.check import (
                 _check_binary,
+                _check_compositor_extension,
                 _check_mutter_display_config,
                 _check_orphaned_pid_files,
                 _check_sessions_dir,
                 _check_stale_sessions,
-                _check_window_calls_extension,
             )
 
             checks = [
                 _check_sessions_dir(),
                 _check_binary("claude", "Claude CLI"),
                 _check_binary("ptyxis", "Terminal emulator"),
-                _check_window_calls_extension(),
+                _check_compositor_extension(),
                 _check_mutter_display_config(),
                 _check_stale_sessions(),
                 _check_orphaned_pid_files(),

@@ -56,7 +56,7 @@ class CompositorAdapter(abc.ABC):
             return None
 
         # Find monitor with the largest overlap area.
-        # Window coordinates from GNOME window-calls are in physical pixels,
+        # Window coordinates from the claude-overview extension are in physical pixels,
         # while monitor rects from Mutter DisplayConfig are in logical pixels.
         # Normalize window coords to each monitor's logical space before comparing.
         best = None

@@ -29,8 +29,8 @@ def _check_binary(name: str, description: str) -> tuple[str, str, str]:
     return "WARN", description, "Not found in PATH"
 
 
-def _check_window_calls_extension() -> tuple[str, str, str]:
-    """Check whether the window-calls GNOME Shell extension is enabled."""
+def _check_compositor_extension() -> tuple[str, str, str]:
+    """Check whether the claude-overview GNOME Shell extension is enabled."""
     try:
         result = subprocess.run(
             ["gnome-extensions", "list", "--enabled"],
@@ -38,12 +38,13 @@ def _check_window_calls_extension() -> tuple[str, str, str]:
             text=True,
             timeout=5,
         )
-        if "window-calls@domandoman.xyz" in result.stdout:
-            return "OK", "Window management", "window-calls extension enabled"
+        if "claude-overview@smmh.dev" in result.stdout:
+            return "OK", "Window management", "claude-overview extension enabled"
         return (
             "WARN",
             "Window management",
-            "window-calls extension not enabled -- focus and geometry features unavailable",
+            "claude-overview extension not enabled -- install from "
+            "https://github.com/smm-h/claude-overview-gnome-extension",
         )
     except FileNotFoundError:
         return "WARN", "Window management", "Cannot verify -- gnome-extensions command not available"
@@ -153,7 +154,7 @@ def run_check() -> None:
         _check_sessions_dir(),
         _check_binary("claude", "Claude CLI"),
         _check_binary("ptyxis", "Terminal emulator"),
-        _check_window_calls_extension(),
+        _check_compositor_extension(),
         _check_mutter_display_config(),
         _check_stale_sessions(),
         _check_orphaned_pid_files(),

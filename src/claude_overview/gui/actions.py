@@ -140,7 +140,7 @@ def pause_sessions(session_ids: set[str], on_done: Callable[[str], None]) -> Non
     if skipped:
         msg_parts.append(f"Skipped {skipped} (not running).")
     if not has_compositor and paused > 0:
-        msg_parts.append("(geometry not saved -- window-calls extension missing)")
+        msg_parts.append("(geometry not saved -- claude-overview extension missing)")
 
     on_done(" ".join(msg_parts))
 
