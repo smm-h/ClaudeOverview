@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_overview.state.profile import (
+    Profile,
     get_default_profile,
     read_config,
     read_profile,
@@ -123,7 +124,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def launch_session(
     cwd: Path,
-    profile: str | None = None,
+    profile: Profile | None = None,
     flags: str | None = None,
     no_mcp: bool = False,
     name: str | None = None,
@@ -162,12 +163,8 @@ def launch_session(
         else sid[:8]
     )
 
-    # Resolve profile: by name if given, otherwise fall back to default
-    resolved_profile = None
-    if profile:
-        resolved_profile = read_profile(profile)
-    else:
-        resolved_profile = get_default_profile()
+    # Use the provided Profile object, or fall back to default
+    resolved_profile = profile if profile is not None else get_default_profile()
 
     # Build extra env dict (inherits current env + overrides)
     env: dict[str, str] | None = None
@@ -297,9 +294,16 @@ def run_launch(args: list[str]) -> None:
             file=sys.stderr,
         )
 
+    # Resolve profile name string to a Profile object for launch_session
+    resolved_profile = None
+    if opts.profile:
+        resolved_profile = read_profile(opts.profile)
+    else:
+        resolved_profile = get_default_profile()
+
     session_id = launch_session(
         cwd=opts.cwd,
-        profile=opts.profile,
+        profile=resolved_profile,
         flags=opts.flags,
         no_mcp=opts.no_mcp,
         name=opts.name,
