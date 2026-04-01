@@ -1,7 +1,10 @@
-"""Session discovery -- scan Claude PID files and BetterClaude state files.
+"""Session discovery -- process-first model with targeted PID file lookups.
 
-Merges both sources into a unified list of session row dicts suitable
-for display in the SessionTable widget.
+Instead of scanning ALL Claude PID files on every refresh, this module:
+1. Uses find_claude_processes() to get the set of running Claude PIDs (one /proc scan)
+2. Checks set membership for liveness (O(1) instead of per-PID syscalls)
+3. Only reads individual PID files (~/.claude*/sessions/<pid>.json) when needed
+   for session-ID resolution of unknown PIDs
 """
 
 from __future__ import annotations
@@ -12,7 +15,7 @@ from pathlib import Path
 
 import orjson
 
-from claude_overview.process.tree import is_claude_process, is_pid_alive
+from claude_overview.process.tree import find_claude_processes
 from claude_overview.state.schema import EffectiveStatus, SessionState, StoredStatus
 from claude_overview.state.store import read_all_states
 
@@ -29,24 +32,21 @@ _STATUS_PRIORITY: dict[EffectiveStatus, int] = {
 
 
 # ---------------------------------------------------------------------------
-# Claude PID file scanning
+# Targeted PID file lookup (replaces the old batch _scan_claude_pid_files)
 # ---------------------------------------------------------------------------
 
 
-def _scan_claude_pid_files() -> list[dict]:
-    """Scan ~/.claude-*/sessions/*.json (and ~/.claude/) for live Claude processes.
+def _lookup_claude_pid_file(pid: int) -> dict | None:
+    """Read ~/.claude*/sessions/<pid>.json for a specific PID.
 
-    Each PID file is named <pid>.json and contains:
-        {"pid": int, "sessionId": str, "cwd": str, "startedAt": int}
+    Returns {"pid": pid, "session_id": str, "cwd": str, "started_at": int,
+    "profile_dir": str} or None if no matching file exists or is unreadable.
 
-    Returns a list of dicts with keys: pid, session_id, cwd, started_at,
-    profile_dir. Only includes entries where the PID is alive AND is a
-    claude process.
+    Only reads ONE file per candidate directory -- no directory scanning.
     """
     home = Path.home()
-    results: list[dict] = []
 
-    # Collect all candidate directories: ~/.claude/ plus ~/.claude-*/
+    # Check ~/.claude/ and ~/.claude-*/ profile directories.
     candidate_dirs: list[Path] = []
     claude_base = home / ".claude"
     if claude_base.is_dir():
@@ -56,35 +56,25 @@ def _scan_claude_pid_files() -> list[dict]:
             candidate_dirs.append(d)
 
     for profile_dir in candidate_dirs:
-        sessions_dir = profile_dir / "sessions"
-        if not sessions_dir.is_dir():
+        pid_file = profile_dir / "sessions" / f"{pid}.json"
+        try:
+            raw = pid_file.read_bytes()
+            data = orjson.loads(raw)
+        except (FileNotFoundError, IsADirectoryError):
+            continue
+        except Exception:
+            log.debug("Skipping unreadable PID file: %s", pid_file)
             continue
 
-        for pid_file in sessions_dir.glob("*.json"):
-            try:
-                raw = pid_file.read_bytes()
-                data = orjson.loads(raw)
-            except Exception:
-                log.debug("Skipping unreadable PID file: %s", pid_file)
-                continue
+        return {
+            "pid": data.get("pid", pid),
+            "session_id": data.get("sessionId", ""),
+            "cwd": data.get("cwd", ""),
+            "started_at": data.get("startedAt", 0),
+            "profile_dir": str(profile_dir),
+        }
 
-            pid = data.get("pid")
-            if not isinstance(pid, int):
-                continue
-
-            # Only include if the PID is alive and is actually a claude process.
-            if not is_pid_alive(pid) or not is_claude_process(pid):
-                continue
-
-            results.append({
-                "pid": pid,
-                "session_id": data.get("sessionId", ""),
-                "cwd": data.get("cwd", ""),
-                "started_at": data.get("startedAt", 0),
-                "profile_dir": str(profile_dir),
-            })
-
-    return results
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +84,7 @@ def _scan_claude_pid_files() -> list[dict]:
 
 def _derive_effective_status(
     state: SessionState,
+    running_pids: set[int],
     claude_pid_by_session: dict[str, int] | None = None,
 ) -> tuple[EffectiveStatus, int | None]:
     """Compute the effective display status from a stored SessionState.
@@ -102,28 +93,24 @@ def _derive_effective_status(
     from state.pid when the stored PID is a dead terminal launcher and the
     real Claude PID was found via Claude's own PID files.
 
-    - ACTIVE + PID alive and is claude -> RUNNING
-    - ACTIVE + PID dead or not claude  -> STALE
-    - PAUSED                           -> PAUSED
-    - ENDED                            -> ENDED
+    - ACTIVE + PID in running_pids  -> RUNNING
+    - ACTIVE + PID not running      -> check fallback -> RUNNING or STALE
+    - PAUSED                        -> PAUSED
+    - ENDED                         -> ENDED
 
     The stored PID may be a short-lived terminal launcher (e.g. ptyxis)
-    that exits immediately after spawning.  When the stored PID fails the
-    liveness check, we fall back to *claude_pid_by_session* -- a mapping
-    from session-id to the real Claude PID obtained from Claude's own PID
-    files (``~/.claude*/sessions/<pid>.json``).
+    that exits immediately after spawning.  When the stored PID is not in
+    running_pids, we fall back to *claude_pid_by_session* -- a mapping
+    from session-id to the real Claude PID obtained from targeted lookups
+    of Claude's own PID files (``~/.claude*/sessions/<pid>.json``).
     """
     if state.status == StoredStatus.ACTIVE:
-        # Fast path: stored PID is the real claude process.
-        if (
-            state.pid is not None
-            and is_pid_alive(state.pid)
-            and is_claude_process(state.pid)
-        ):
+        # Fast path: stored PID is a running Claude process.
+        if state.pid is not None and state.pid in running_pids:
             return EffectiveStatus.RUNNING, state.pid
 
         # Fallback: the stored PID may be a dead terminal launcher.
-        # Look up the real Claude PID from Claude's own PID files.
+        # Look up the real Claude PID from targeted PID file lookups.
         if claude_pid_by_session:
             real_pid = claude_pid_by_session.get(state.id)
             if real_pid is not None:
@@ -174,35 +161,56 @@ def _sort_rows(rows: list[dict]) -> None:
 # ---------------------------------------------------------------------------
 
 
-def discover_managed_sessions() -> tuple[list[dict], set[str], set[int]]:
+def discover_managed_sessions(
+    running_pids: set[int] | None = None,
+) -> tuple[list[dict], set[str], set[int]]:
     """Fast path: read BetterClaude state files and derive effective status.
 
-    Also scans Claude PID files to build a session-id -> PID fallback map
-    (needed for the PID mismatch fix where the stored PID is a dead terminal
-    launcher like ptyxis). This PID scan is fast because it only reads small
-    JSON files and checks /proc -- no heavy work.
+    Args:
+        running_pids: Set of PIDs of running Claude processes, as returned
+            by find_claude_processes(). If None, calls find_claude_processes()
+            internally (backward compatibility).
+
+    For ACTIVE sessions whose stored PID is not in running_pids, does a
+    targeted lookup of the Claude PID file for that session to handle the
+    terminal-launcher PID mismatch case.
 
     Returns:
         (rows, managed_session_ids, managed_pids) -- the rows are sorted,
         and the two sets are needed by discover_unmanaged_sessions() to
         filter out already-managed entries.
     """
-    # Scan Claude PID files for the session-id -> PID fallback map.
-    pid_entries = _scan_claude_pid_files()
-    claude_pid_by_session: dict[str, int] = {
-        e["session_id"]: e["pid"]
-        for e in pid_entries
-        if e["session_id"]
-    }
+    if running_pids is None:
+        running_pids = {pid for pid, _cwd in find_claude_processes()}
 
     states = read_all_states()
+
+    # Build the session-id -> Claude PID fallback map only for ACTIVE sessions
+    # whose stored PID is NOT in running_pids (i.e., likely a dead terminal
+    # launcher). This avoids scanning all PID files -- only targeted reads.
+    claude_pid_by_session: dict[str, int] = {}
+    for state in states:
+        if state.status != StoredStatus.ACTIVE:
+            continue
+        if state.pid is not None and state.pid in running_pids:
+            # Stored PID is alive and is a Claude process -- no fallback needed.
+            continue
+        # Stored PID is dead or not a Claude process; do a targeted lookup
+        # for each running PID to find one that matches this session ID.
+        for pid in running_pids:
+            entry = _lookup_claude_pid_file(pid)
+            if entry and entry["session_id"] == state.id:
+                claude_pid_by_session[state.id] = pid
+                break
 
     rows: list[dict] = []
     managed_session_ids: set[str] = set()
     managed_pids: set[int] = set()
 
     for state in states:
-        eff_status, eff_pid = _derive_effective_status(state, claude_pid_by_session)
+        eff_status, eff_pid = _derive_effective_status(
+            state, running_pids, claude_pid_by_session,
+        )
         managed_session_ids.add(state.id)
         # eff_pid may differ from state.pid when the stored PID was a dead
         # terminal launcher and the real Claude PID was found via PID files.
@@ -226,35 +234,65 @@ def discover_managed_sessions() -> tuple[list[dict], set[str], set[int]]:
 def discover_unmanaged_sessions(
     managed_session_ids: set[str],
     managed_pids: set[int],
+    running_pids: set[int] | None = None,
+    running_claude: list[tuple[int, str]] | None = None,
 ) -> list[dict]:
-    """Slow path: scan Claude PID files for sessions not in BetterClaude state.
+    """Discover running Claude processes not tracked by BetterClaude state files.
 
-    This re-scans Claude PID files (which involves is_claude_process checks)
-    and filters out entries already covered by managed sessions.
+    Args:
+        managed_session_ids: Session IDs already known from managed state files.
+        managed_pids: PIDs already accounted for in managed sessions.
+        running_pids: Set of running Claude PIDs (for filtering). If None,
+            derived from running_claude or find_claude_processes().
+        running_claude: List of (pid, cwd) tuples from find_claude_processes().
+            If None, calls find_claude_processes() internally.
+
+    For each running PID not in managed_pids, does a targeted PID file lookup
+    to get the session ID. If no PID file exists, still creates an unmanaged
+    row using the cwd from the process scan.
 
     Returns sorted unmanaged rows.
     """
-    pid_entries = _scan_claude_pid_files()
+    if running_claude is None:
+        running_claude = find_claude_processes()
+    if running_pids is None:
+        running_pids = {pid for pid, _cwd in running_claude}
+
     rows: list[dict] = []
 
-    for entry in pid_entries:
-        if entry["session_id"] in managed_session_ids:
+    for pid, proc_cwd in running_claude:
+        # Skip PIDs already accounted for by a managed session.
+        if pid in managed_pids:
             continue
-        # Also skip entries whose PID already belongs to a managed session.
-        # PID files may have empty/mismatched sessionId, so session_id-based
-        # dedup alone is insufficient -- we must also dedup by PID.
-        if entry["pid"] in managed_pids:
-            continue
+
+        # Targeted lookup: try to get session ID and metadata from PID file.
+        entry = _lookup_claude_pid_file(pid)
+
+        if entry and entry["session_id"]:
+            session_id = entry["session_id"]
+            # Skip if this session ID is already managed.
+            if session_id in managed_session_ids:
+                continue
+            cwd = entry["cwd"] or proc_cwd
+            started_at = _epoch_ms_to_iso(entry["started_at"])
+            profile_dir = entry["profile_dir"]
+        else:
+            # No PID file found -- use process scan data.
+            session_id = f"unmanaged-{pid}"
+            cwd = proc_cwd
+            started_at = ""
+            profile_dir = ""
+
         rows.append({
-            "id": entry["session_id"] or f"unmanaged-{entry['pid']}",
+            "id": session_id,
             "status": EffectiveStatus.UNMANAGED,
-            "pid": entry["pid"],
-            "directory": entry["cwd"],
+            "pid": pid,
+            "directory": cwd,
             "branch": None,
             "launcher": "unknown",
-            "created_at": _epoch_ms_to_iso(entry["started_at"]),
+            "created_at": started_at,
             "state": None,
-            "profile": entry["profile_dir"],
+            "profile": profile_dir,
         })
 
     _sort_rows(rows)
@@ -267,14 +305,27 @@ def discover_unmanaged_sessions(
 
 
 def discover_sessions() -> list[dict]:
-    """Discover all sessions from BetterClaude state files and Claude PID files.
+    """Discover all sessions from BetterClaude state files and running processes.
+
+    Calls find_claude_processes() once and passes the result to both
+    discover_managed_sessions() and discover_unmanaged_sessions(), avoiding
+    redundant /proc scans.
 
     Returns a sorted list of row dicts ready for SessionTable.refresh_data().
     Each dict has keys: id, status, pid, directory, branch, launcher,
     created_at, state.
     """
-    managed_rows, managed_sids, managed_pids = discover_managed_sessions()
-    unmanaged_rows = discover_unmanaged_sessions(managed_sids, managed_pids)
+    running_claude = find_claude_processes()
+    running_pids = {pid for pid, _cwd in running_claude}
+
+    managed_rows, managed_sids, managed_pids = discover_managed_sessions(
+        running_pids=running_pids,
+    )
+    unmanaged_rows = discover_unmanaged_sessions(
+        managed_sids, managed_pids,
+        running_pids=running_pids,
+        running_claude=running_claude,
+    )
     all_rows = managed_rows + unmanaged_rows
     _sort_rows(all_rows)
     return all_rows

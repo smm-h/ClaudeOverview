@@ -75,31 +75,34 @@ def _check_mutter_display_config() -> tuple[str, str, str]:
 def _check_stale_sessions() -> tuple[str, str, str]:
     """Count sessions with stored status ACTIVE but dead PIDs.
 
-    Uses the same fallback logic as discovery: if the stored PID is a
-    dead terminal launcher, check Claude's own PID files by session ID.
+    Uses the process-first model: scans /proc once for all Claude processes,
+    then checks set membership. Falls back to targeted PID file lookups for
+    terminal-launcher PID mismatches.
     """
     from claude_overview.state.store import read_all_states
     from claude_overview.state.schema import StoredStatus
-    from claude_overview.state.discovery import _scan_claude_pid_files
-    from claude_overview.process.tree import is_pid_alive, is_claude_process
+    from claude_overview.state.discovery import _lookup_claude_pid_file
+    from claude_overview.process.tree import find_claude_processes
 
-    # Build session-id -> claude PID lookup from Claude's PID files.
-    claude_pid_by_session: dict[str, int] = {
-        e["session_id"]: e["pid"]
-        for e in _scan_claude_pid_files()
-        if e["session_id"]
-    }
+    running_pids = {pid for pid, _cwd in find_claude_processes()}
 
     states = read_all_states()
     stale = 0
     for state in states:
         if state.status == StoredStatus.ACTIVE:
             pid = state.pid
-            if pid is not None and is_pid_alive(pid) and is_claude_process(pid):
+            if pid is not None and pid in running_pids:
                 continue
-            # Fallback: check Claude's PID files for the real PID.
-            real_pid = claude_pid_by_session.get(state.id)
-            if real_pid is not None:
+            # Fallback: stored PID may be a dead terminal launcher.
+            # Check if any running Claude PID has a PID file matching
+            # this session ID.
+            found = False
+            for rpid in running_pids:
+                entry = _lookup_claude_pid_file(rpid)
+                if entry and entry["session_id"] == state.id:
+                    found = True
+                    break
+            if found:
                 continue
             stale += 1
 
