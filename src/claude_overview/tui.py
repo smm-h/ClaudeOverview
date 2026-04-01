@@ -554,12 +554,33 @@ class OverviewApp(App):
         profile: str | None,
         flags: str | None,
     ) -> None:
-        """Background worker: launch a new Claude session off the main thread."""
+        """Background worker: launch a new Claude session off the main thread.
+
+        The *profile* parameter is a claude_config_dir path from the TUI
+        dropdown.  We resolve it to a Profile object before calling
+        launch_session.
+        """
         from claude_overview.launch import launch_session
+        from claude_overview.state.profile import (
+            Profile,
+            find_profile_by_config_dir,
+        )
+
+        # Resolve the config dir path to a Profile object
+        resolved_profile = None
+        if profile:
+            resolved_profile = find_profile_by_config_dir(profile)
+            if resolved_profile is None:
+                # Fallback: create an ad-hoc Profile from the path (e.g. when
+                # the dropdown was populated via filesystem scan, not the store)
+                dir_name = Path(profile).name.lstrip(".")
+                resolved_profile = Profile(
+                    name=dir_name, claude_config_dir=profile,
+                )
 
         self.call_from_thread(self.set_status, "Launching session...")
         try:
-            sid = launch_session(cwd=cwd, profile=profile, flags=flags)
+            sid = launch_session(cwd=cwd, profile=resolved_profile, flags=flags)
             self.call_from_thread(self.set_status, f"Launched session {sid[:8]}")
         except Exception as exc:
             self.call_from_thread(self.set_status, f"Launch failed: {exc}")
