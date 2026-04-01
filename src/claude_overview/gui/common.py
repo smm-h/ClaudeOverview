@@ -140,14 +140,13 @@ def build_minimap(
     da.set_size_request(_MINIMAP_WIDTH, _MINIMAP_HEIGHT)
 
     # When physical monitor sizes (mm) are available, use them so that a
-    # 27" external monitor looks visually bigger than a 14" laptop.
-    # We rebuild positions edge-to-edge in mm space: each monitor keeps
-    # its mm width/height, and its position is computed so that edges
-    # that were adjacent in logical space remain adjacent in mm space.
-    # Window rects are mapped proportionally within their host monitor.
+    # 27" external looks bigger than a 14" laptop.  Mutter's logical x,y
+    # already reflect the user's GNOME Display Settings arrangement, so
+    # we keep those positions and just replace each monitor's pixel
+    # dimensions with mm values.  A per-monitor mm/px ratio maps window
+    # rects proportionally within their host monitor.
     has_mm = all(m.get("width_mm") and m.get("height_mm") for m in monitors)
     if has_mm:
-        # Build per-monitor mm_per_px ratios for proportional window mapping.
         mm_info: list[dict] = []
         for m in monitors:
             mm_info.append({
@@ -158,53 +157,14 @@ def build_minimap(
                 "sy": m["height_mm"] / m["height"],
             })
 
-        # Rebuild positions: for each monitor, find which logical edge
-        # it shares with another monitor and compute mm offset from that
-        # neighbor's mm edge.  Sort by logical position so we process
-        # top-left first and accumulate outward.
-        mm_info.sort(key=lambda mi: (mi["ly"], mi["lx"]))
-        mm_pos: list[tuple[float, float]] = [(0.0, 0.0)] * len(mm_info)
-        placed = {0}
-        mm_pos[0] = (0.0, 0.0)
-        for i in range(len(mm_info)):
-            if i in placed:
-                continue
-            mi = mm_info[i]
-            for j in placed:
-                mj = mm_info[j]
-                # Check if mi is directly below mj.
-                if (abs(mi["ly"] - (mj["ly"] + mj["lh"])) < 2
-                        and abs(mi["lx"] - mj["lx"]) < mi["lw"]):
-                    mm_pos[i] = (mm_pos[j][0], mm_pos[j][1] + mj["ph"])
-                    placed.add(i)
-                    break
-                # Check if mi is directly right of mj.
-                if (abs(mi["lx"] - (mj["lx"] + mj["lw"])) < 2
-                        and abs(mi["ly"] - mj["ly"]) < mi["lh"]):
-                    mm_pos[i] = (mm_pos[j][0] + mj["pw"], mm_pos[j][1])
-                    placed.add(i)
-                    break
-                # Check if mi is directly above mj.
-                if (abs(mj["ly"] - (mi["ly"] + mi["lh"])) < 2
-                        and abs(mi["lx"] - mj["lx"]) < mi["lw"]):
-                    mm_pos[i] = (mm_pos[j][0], mm_pos[j][1] - mi["ph"])
-                    placed.add(i)
-                    break
-                # Check if mi is directly left of mj.
-                if (abs(mj["lx"] - (mi["lx"] + mi["lw"])) < 2
-                        and abs(mi["ly"] - mj["ly"]) < mi["lh"]):
-                    mm_pos[i] = (mm_pos[j][0] - mi["pw"], mm_pos[j][1])
-                    placed.add(i)
-                    break
-            if i not in placed:
-                # Fallback: use avg scale for unplaceable monitors.
-                avg_sx = sum(mi["sx"] for mi in mm_info) / len(mm_info)
-                mm_pos[i] = (mi["lx"] * avg_sx, mi["ly"] * avg_sx)
-                placed.add(i)
+        # Use the highest mm/px ratio as the global position scale so
+        # the physically bigger monitor keeps its mm size and positions
+        # stay proportional to the Mutter arrangement.
+        ref_scale = max(mi["sx"] for mi in mm_info)
 
         monitor_rects = [
-            (mm_pos[i][0], mm_pos[i][1], mm_info[i]["pw"], mm_info[i]["ph"])
-            for i in range(len(mm_info))
+            (mi["lx"] * ref_scale, mi["ly"] * ref_scale, mi["pw"], mi["ph"])
+            for mi in mm_info
         ]
 
         # Map window rect proportionally within its host monitor.
@@ -215,19 +175,18 @@ def build_minimap(
             for i, mi in enumerate(mm_info):
                 if (mi["lx"] <= wcx < mi["lx"] + mi["lw"]
                         and mi["ly"] <= wcy < mi["ly"] + mi["lh"]):
+                    mx, my = monitor_rects[i][0], monitor_rects[i][1]
                     wr = (
-                        mm_pos[i][0] + (win_rect["x"] - mi["lx"]) * mi["sx"],
-                        mm_pos[i][1] + (win_rect["y"] - mi["ly"]) * mi["sy"],
+                        mx + (win_rect["x"] - mi["lx"]) * mi["sx"],
+                        my + (win_rect["y"] - mi["ly"]) * mi["sy"],
                         win_rect["width"] * mi["sx"],
                         win_rect["height"] * mi["sy"],
                     )
                     break
             if wr is None:
-                # Window not inside any monitor -- use first monitor's scale.
-                s = mm_info[0]["sx"]
                 wr = (
-                    win_rect["x"] * s, win_rect["y"] * s,
-                    win_rect["width"] * s, win_rect["height"] * s,
+                    win_rect["x"] * ref_scale, win_rect["y"] * ref_scale,
+                    win_rect["width"] * ref_scale, win_rect["height"] * ref_scale,
                 )
     else:
         # Fallback: use logical pixel dimensions directly.
