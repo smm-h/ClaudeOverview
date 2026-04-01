@@ -14,6 +14,12 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from claude_overview.state.profile import (
+    get_default_profile,
+    read_config,
+    read_profile,
+    resolve_gh_token,
+)
 from claude_overview.state.schema import (
     ClaudeInfo,
     ExternalLinks,
@@ -95,7 +101,8 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Path to a context / system-prompt file",
     )
     p.add_argument("--flags", default=None, help="Additional Claude CLI flags (space-separated)")
-    p.add_argument("--profile", default=None, help="Claude profile directory")
+    p.add_argument("--profile", default=None, help="Profile name (e.g. 'personal', 'work'); uses default from config if omitted")
+    p.add_argument("--no-mcp", action="store_true", default=False, help="Omit --strict-mcp-config from default flags")
     p.add_argument("--launcher", default="claude-overview", help="What launched this (default: claude-overview)")
     p.add_argument("--launcher-version", default=None, help="Launcher version string")
     p.add_argument(
@@ -118,6 +125,7 @@ def launch_session(
     cwd: Path,
     profile: str | None = None,
     flags: str | None = None,
+    no_mcp: bool = False,
     name: str | None = None,
     session_id: str | None = None,
     launcher: str = "claude-overview",
@@ -154,8 +162,43 @@ def launch_session(
         else sid[:8]
     )
 
-    # Build the claude command
+    # Resolve profile: by name if given, otherwise fall back to default
+    resolved_profile = None
+    if profile:
+        resolved_profile = read_profile(profile)
+    else:
+        resolved_profile = get_default_profile()
+
+    # Build extra env dict (inherits current env + overrides)
+    env: dict[str, str] | None = None
+    if extra_env:
+        env = dict(os.environ)
+        env.update(extra_env)
+
+    # Apply profile: set CLAUDE_CONFIG_DIR and GH_TOKEN
+    profile_config_dir: str | None = None
+    if resolved_profile:
+        profile_config_dir = resolved_profile.claude_config_dir
+        default_config_dir = str(Path.home() / ".claude")
+        if profile_config_dir and profile_config_dir != default_config_dir:
+            if env is None:
+                env = dict(os.environ)
+            env["CLAUDE_CONFIG_DIR"] = profile_config_dir
+        token = resolve_gh_token(resolved_profile)
+        if token:
+            if env is None:
+                env = dict(os.environ)
+            env["GH_TOKEN"] = token
+
+    # Read default flags from config, apply --no-mcp filter
+    config = read_config()
+    default_flags = list(config.default_flags)
+    if no_mcp:
+        default_flags = [f for f in default_flags if f != "--strict-mcp-config"]
+
+    # Build the claude command: default flags first, then user flags
     claude_cmd: list[str] = ["claude", "--session-id", sid]
+    claude_cmd.extend(default_flags)
     cli_flags: list[str] = []
     if flags:
         cli_flags = flags.split()
@@ -166,19 +209,6 @@ def launch_session(
         spf = system_prompt_file.resolve()
         if spf.is_file():
             claude_cmd.extend(["--append-system-prompt-file", str(spf)])
-
-    # Build extra env dict (inherits current env + overrides)
-    env: dict[str, str] | None = None
-    if extra_env:
-        env = dict(os.environ)
-        env.update(extra_env)
-
-    # Inject CLAUDE_CONFIG_DIR when using a non-default profile.
-    default_config_dir = str(Path.home() / ".claude")
-    if profile and profile != default_config_dir:
-        if env is None:
-            env = dict(os.environ)
-        env["CLAUDE_CONFIG_DIR"] = profile
 
     # Write initial state file
     ensure_sessions_dir()
@@ -204,8 +234,8 @@ def launch_session(
             pr_url=pr_url,
         ),
         claude=ClaudeInfo(
-            profile=profile,
-            cli_flags=cli_flags,
+            profile=profile_config_dir,
+            cli_flags=default_flags + cli_flags,
             name=display_name,
             system_prompt_file=str(system_prompt_file) if system_prompt_file else None,
         ),
@@ -271,6 +301,7 @@ def run_launch(args: list[str]) -> None:
         cwd=opts.cwd,
         profile=opts.profile,
         flags=opts.flags,
+        no_mcp=opts.no_mcp,
         name=opts.name,
         session_id=opts.session_id,
         launcher=opts.launcher,
