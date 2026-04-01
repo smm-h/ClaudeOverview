@@ -456,11 +456,30 @@ def launch_new_session(
 
     Delegates to ``claude_overview.launch.launch_session`` and reports the
     result via *on_done*.
+
+    The *profile* parameter is a claude_config_dir path from the GUI dropdown.
+    We resolve it to a Profile object before passing to launch_session.
     """
     from claude_overview.launch import launch_session
+    from claude_overview.state.profile import (
+        Profile,
+        find_profile_by_config_dir,
+    )
+
+    # Resolve the config dir path to a Profile object
+    resolved_profile = None
+    if profile:
+        resolved_profile = find_profile_by_config_dir(profile)
+        if resolved_profile is None:
+            # Fallback: create an ad-hoc Profile from the path (e.g. when
+            # the dropdown was populated via filesystem scan, not the store)
+            dir_name = Path(profile).name.lstrip(".")
+            resolved_profile = Profile(
+                name=dir_name, claude_config_dir=profile,
+            )
 
     try:
-        sid = launch_session(cwd=Path(cwd), profile=profile, flags=flags)
+        sid = launch_session(cwd=Path(cwd), profile=resolved_profile, flags=flags)
         on_done(f"Launched session {sid[:8]}")
     except Exception as exc:
         on_done(f"Launch failed: {exc}")
