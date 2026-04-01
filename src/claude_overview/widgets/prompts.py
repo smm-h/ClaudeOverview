@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import os
-from pathlib import Path
 
-from claude_overview.state.profile import read_all_profiles
+from claude_overview.state.profile import scan_profiles
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical
@@ -67,51 +66,16 @@ class NewSessionPrompt(ModalScreen[dict | None]):
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _is_valid_claude_profile(path: Path) -> bool:
-        """Check whether *path* looks like a real Claude profile directory.
-
-        A valid profile must contain at least one of: ``settings.json``,
-        ``credentials.json``, ``.credentials.json``, a ``projects/`` dir,
-        or a ``sessions/`` dir.  Mirrors the GUI's validation in
-        ``gui/dialogs.py``.
-        """
-        markers = (
-            path / "settings.json",
-            path / "credentials.json",
-            path / ".credentials.json",
-            path / "projects",
-            path / "sessions",
-        )
-        return any(m.exists() for m in markers)
-
-    @staticmethod
-    def _get_profiles_from_filesystem() -> list[tuple[str, str]]:
-        """Fallback: scan ~/.claude and ~/.claude-* directories on the filesystem.
-
-        Used when no profiles are registered in the profile store, so existing
-        users who haven't set up profiles yet still get a working dropdown.
-        """
-        home = Path.home()
-        profiles: list[tuple[str, str]] = []
-        base = home / ".claude"
-        if base.is_dir() and NewSessionPrompt._is_valid_claude_profile(base):
-            profiles.append((str(base), str(base)))
-        for d in sorted(home.glob(".claude-*")):
-            if d.is_dir() and NewSessionPrompt._is_valid_claude_profile(d):
-                profiles.append((str(d), str(d)))
-        return profiles if profiles else [("(default)", "")]
-
-    @staticmethod
     def _get_profiles() -> list[tuple[str, str]]:
-        """Return profile options as (display_name, full_path) tuples.
+        """Return profile options as (display_name, config_dir) tuples.
 
-        Prefers profiles registered in the profile store. Falls back to
-        filesystem scanning if the store is empty (backward compatibility).
+        Delegates to the shared :func:`scan_profiles` in the state module.
+        Returns a ``[("(default)", "")]`` sentinel if no profiles are found.
         """
-        store_profiles = read_all_profiles()
-        if store_profiles:
-            return [(p.name, p.claude_config_dir) for p in store_profiles]
-        return NewSessionPrompt._get_profiles_from_filesystem()
+        profiles = scan_profiles()
+        if profiles:
+            return [(p.name, p.claude_config_dir) for p in profiles]
+        return [("(default)", "")]
 
     # ------------------------------------------------------------------
     # Event handlers
