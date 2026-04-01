@@ -199,12 +199,20 @@ def resume_sessions(session_ids: set[str], on_done: Callable[[str], None]) -> No
             if spf.is_file():
                 claude_cmd.extend(["--append-system-prompt-file", str(spf)])
 
-        # Inject CLAUDE_CONFIG_DIR when resuming with a non-default profile.
+        # Inject CLAUDE_CONFIG_DIR and GH_TOKEN when resuming with a
+        # non-default profile (mirrors launch.py's launch_session logic).
         env: dict[str, str] | None = None
         default_config_dir = str(Path.home() / ".claude")
         if state.claude.profile and state.claude.profile != default_config_dir:
             env = dict(os.environ)
             env["CLAUDE_CONFIG_DIR"] = state.claude.profile
+            # Resolve GH_TOKEN from the profile's gh_user setting.
+            from claude_overview.state.profile import find_profile_by_config_dir, resolve_gh_token
+            profile = find_profile_by_config_dir(state.claude.profile)
+            if profile:
+                token = resolve_gh_token(profile)
+                if token:
+                    env["GH_TOKEN"] = token
 
         # Launch terminal.
         name = state.claude.name or sid[:8]
