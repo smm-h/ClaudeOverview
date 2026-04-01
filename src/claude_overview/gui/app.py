@@ -20,7 +20,7 @@ gi.require_version("Gdk", "4.0")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 from claude_overview.gui import actions as gui_actions  # noqa: E402
-from claude_overview.gui.common import relative_age, status_icon  # noqa: E402
+from claude_overview.gui.common import build_minimap, relative_age, status_icon  # noqa: E402
 from claude_overview.gui.detail_panel import DetailPanel  # noqa: E402
 from claude_overview.gui.dialogs import show_new_session_dialog  # noqa: E402
 from claude_overview.gui.transcript_panel import TranscriptPanel  # noqa: E402
@@ -29,6 +29,7 @@ from claude_overview.state.discovery import (  # noqa: E402
     discover_managed_sessions,
     discover_unmanaged_sessions,
 )
+from claude_overview.process.tree import find_terminal_ancestor  # noqa: E402
 from claude_overview.state.schema import EffectiveStatus, SessionState  # noqa: E402
 
 log = logging.getLogger(__name__)
@@ -74,6 +75,10 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Guard: prevent double-clicks on action buttons while an action
         # is running in a background thread.
         self._action_in_flight: bool = False
+
+        # Compositor data cached by _populate_sessions for minimap rendering.
+        self._monitors: list[dict] = []
+        self._window_list: list[dict] = []
 
         # Selection mode state: when True, rows show checkboxes for
         # multi-select and the content pane shows a bulk action bar.
@@ -1178,8 +1183,25 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         def _discover() -> None:
             rows, sids, pids = discover_managed_sessions()
+
+            # Fetch compositor data for minimap rendering.
+            monitors: list[dict] = []
+            windows: list[dict] = []
+            try:
+                from claude_overview.compositor.gnome import GnomeCompositor
+
+                compositor = GnomeCompositor()
+                if compositor.is_available():
+                    monitors = compositor.get_monitors()
+                    windows = compositor.list_windows()
+            except Exception:
+                # Compositor unavailable -- minimaps will render empty.
+                pass
+
             # Hand results back to the GTK main thread.
-            GLib.idle_add(self._on_sessions_discovered, rows, sids, pids)
+            GLib.idle_add(
+                self._on_sessions_discovered, rows, sids, pids, monitors, windows,
+            )
 
         thread = threading.Thread(target=_discover, daemon=True)
         thread.start()
@@ -1189,6 +1211,8 @@ class OverviewWindow(Adw.ApplicationWindow):
         rows: list[dict],
         managed_session_ids: set[str],
         managed_pids: set[int],
+        monitors: list[dict],
+        windows: list[dict],
     ) -> bool:
         """Callback invoked on the main thread with discovery results.
 
@@ -1197,6 +1221,8 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._refresh_in_flight = False
         self._managed_session_ids = managed_session_ids
         self._managed_pids = managed_pids
+        self._monitors = monitors
+        self._window_list = windows
 
         # Preserve any existing unmanaged rows (they come from orphan scans).
         unmanaged = [
@@ -1283,6 +1309,11 @@ class OverviewWindow(Adw.ApplicationWindow):
                 subtitle = f"{display_dir} @ {branch}" if display_dir else f"@ {branch}"
             action_row.set_subtitle(subtitle)
 
+            # -- Suffix: minimap (added before the age label so it appears left of it)
+            win_rect = self._get_window_rect_for_session(row_dict)
+            minimap = build_minimap(self._monitors, win_rect, row_dict["status"])
+            action_row.add_suffix(minimap)
+
             # -- Suffix: relative age label, styled dim
             age_text = relative_age(row_dict.get("created_at", ""))
             if age_text:
@@ -1311,6 +1342,81 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Preserve selection: re-select the previously selected session if
         # it still exists in the list; otherwise clear the detail panel.
         self._restore_selection()
+
+    # -- Minimap helpers --------------------------------------------------------
+
+    def _get_window_rect_for_session(self, row_dict: dict) -> dict | None:
+        """Return a logical-pixel window rect for a session, or None.
+
+        For RUNNING sessions: find the terminal window by walking up the
+        process tree from the session PID to a window PID.
+        For PAUSED sessions: use the saved pause_resume geometry.
+        For all others: return None (no window highlight).
+        """
+        status = row_dict["status"]
+
+        if status is EffectiveStatus.PAUSED:
+            state: SessionState | None = row_dict.get("state")
+            if state and state.pause_resume and state.pause_resume.geometry:
+                geom = state.pause_resume.geometry
+                # Saved geometry is in physical pixels. Convert to logical
+                # using the saved scale (or 1.0 if absent).
+                scale = state.pause_resume.geometry_scale or 1.0
+                return {
+                    "x": geom.x / scale,
+                    "y": geom.y / scale,
+                    "width": geom.width / scale,
+                    "height": geom.height / scale,
+                }
+            return None
+
+        if status is not EffectiveStatus.RUNNING:
+            return None
+
+        pid = row_dict.get("pid")
+        if not pid or not self._window_list:
+            return None
+
+        # Build a PID -> window mapping for quick lookup.
+        window_by_pid: dict[int, dict] = {}
+        for w in self._window_list:
+            wpid = w.get("pid")
+            if wpid:
+                window_by_pid[wpid] = w
+
+        # Direct match: session PID owns a window.
+        win = window_by_pid.get(pid)
+        if win is None:
+            # Walk up the process tree to find the terminal ancestor.
+            ancestor_pid = find_terminal_ancestor(pid, set(window_by_pid.keys()))
+            if ancestor_pid is not None:
+                win = window_by_pid.get(ancestor_pid)
+
+        if win is None:
+            return None
+
+        # Window coords are in physical pixels; divide by the monitor scale
+        # of the monitor the window center lands on, to get logical coords
+        # consistent with the monitor layout.
+        wx, wy = win["x"], win["y"]
+        ww, wh = win["width"], win["height"]
+        cx, cy = wx + ww / 2, wy + wh / 2
+        scale = 1.0
+        for m in self._monitors:
+            ms = m.get("scale", 1.0)
+            # Monitor rect is logical; window center is physical -- convert.
+            lx, ly = cx / ms, cy / ms
+            if (m["x"] <= lx < m["x"] + m["width"]
+                    and m["y"] <= ly < m["y"] + m["height"]):
+                scale = ms
+                break
+
+        return {
+            "x": wx / scale,
+            "y": wy / scale,
+            "width": ww / scale,
+            "height": wh / scale,
+        }
 
     # -- Filtering (search + ended toggle) ------------------------------------
 

@@ -5,12 +5,14 @@ Consolidates utilities that were duplicated across app.py and detail_panel.py.
 
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 import gi
 
 gi.require_version("Gtk", "4.0")
 
+import cairo  # noqa: E402
 from gi.repository import Gtk  # noqa: E402
 
 from claude_overview.state.schema import EffectiveStatus  # noqa: E402
@@ -66,3 +68,137 @@ def status_icon(status: EffectiveStatus) -> Gtk.Image:
     image = Gtk.Image.new_from_icon_name(icon_name)
     image.add_css_class(css_class)
     return image
+
+
+# -- Minimap widget ------------------------------------------------------------
+
+# Window fill colors keyed by EffectiveStatus: (r, g, b, a).
+_MINIMAP_WIN_COLORS: dict[EffectiveStatus, tuple[float, float, float, float]] = {
+    EffectiveStatus.RUNNING: (0.35, 0.75, 0.35, 0.8),
+    EffectiveStatus.PAUSED: (0.35, 0.55, 0.85, 0.8),
+}
+_MINIMAP_WIN_COLOR_DEFAULT = (0.5, 0.5, 0.5, 0.5)
+
+# Fixed pixel dimensions for the minimap widget.
+_MINIMAP_WIDTH = 48
+_MINIMAP_HEIGHT = 32
+_MINIMAP_PAD = 1  # padding inside the drawing area
+_MINIMAP_CORNER_RADIUS = 2  # rounded-corner radius for monitor outlines
+
+
+def _rounded_rect(
+    ctx: cairo.Context, x: float, y: float, w: float, h: float, r: float
+) -> None:
+    """Add a rounded-rectangle sub-path to *ctx*.
+
+    Uses arcs at each corner. If the rectangle is too small for the
+    requested radius, the radius is clamped.
+    """
+    r = min(r, w / 2, h / 2)
+    if r <= 0:
+        ctx.rectangle(x, y, w, h)
+        return
+    ctx.new_sub_path()
+    ctx.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+    ctx.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+    ctx.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+    ctx.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+    ctx.close_path()
+
+
+def build_minimap(
+    monitors: list[dict],
+    win_rect: dict | None,
+    status: EffectiveStatus,
+) -> Gtk.DrawingArea:
+    """Create a tiny monitor-layout diagram showing the session's window position.
+
+    Parameters
+    ----------
+    monitors:
+        List of monitor dicts from ``get_monitors()``, each containing
+        ``x, y, width, height`` (logical pixels) and ``scale``.
+    win_rect:
+        Dict with ``x, y, width, height`` for the session window in
+        *logical* pixels (already divided by monitor scale), or ``None``
+        if the window position is unknown.
+    status:
+        The session's effective status -- determines the fill color of
+        the window rectangle.
+
+    Returns a ``Gtk.DrawingArea`` sized 48x32 (or 0x0 when no monitors
+    are available).
+    """
+    da = Gtk.DrawingArea()
+    da.set_valign(Gtk.Align.CENTER)
+
+    if not monitors:
+        # Nothing to draw -- make the widget invisible / zero-sized.
+        da.set_size_request(0, 0)
+        return da
+
+    da.set_size_request(_MINIMAP_WIDTH, _MINIMAP_HEIGHT)
+
+    # Pre-compute the bounding box of the entire monitor layout so the
+    # draw callback can scale everything to fit.
+    bbox_x1 = min(m["x"] for m in monitors)
+    bbox_y1 = min(m["y"] for m in monitors)
+    bbox_x2 = max(m["x"] + m["width"] for m in monitors)
+    bbox_y2 = max(m["y"] + m["height"] for m in monitors)
+    bbox_w = bbox_x2 - bbox_x1 or 1
+    bbox_h = bbox_y2 - bbox_y1 or 1
+
+    # Uniform scale factor to fit the layout inside the padded area.
+    avail_w = _MINIMAP_WIDTH - 2 * _MINIMAP_PAD
+    avail_h = _MINIMAP_HEIGHT - 2 * _MINIMAP_PAD
+    scale = min(avail_w / bbox_w, avail_h / bbox_h)
+
+    # Centering offsets so the layout is centered within the widget.
+    off_x = _MINIMAP_PAD + (avail_w - bbox_w * scale) / 2
+    off_y = _MINIMAP_PAD + (avail_h - bbox_h * scale) / 2
+
+    win_color = _MINIMAP_WIN_COLORS.get(status, _MINIMAP_WIN_COLOR_DEFAULT)
+
+    def _draw(
+        _da: Gtk.DrawingArea,
+        ctx: cairo.Context,
+        _width: int,
+        _height: int,
+    ) -> None:
+        # Helper: transform a logical rect to widget pixel coords.
+        def _tx(lx: float, ly: float, lw: float, lh: float) -> tuple[float, float, float, float]:
+            return (
+                off_x + (lx - bbox_x1) * scale,
+                off_y + (ly - bbox_y1) * scale,
+                lw * scale,
+                lh * scale,
+            )
+
+        # Draw monitor outlines: foreground color at low opacity.
+        # Fetch the foreground from the widget's style context so it
+        # adapts to light/dark themes automatically.
+        style = _da.get_style_context()
+        fg = style.get_color()
+        ctx.set_source_rgba(fg.red, fg.green, fg.blue, 0.25)
+        ctx.set_line_width(1)
+        for m in monitors:
+            mx, my, mw, mh = _tx(m["x"], m["y"], m["width"], m["height"])
+            _rounded_rect(ctx, mx, my, mw, mh, _MINIMAP_CORNER_RADIUS)
+            ctx.stroke()
+
+        # Draw the session window rectangle (filled).
+        if win_rect is not None:
+            wx, wy, ww, wh = _tx(
+                win_rect["x"], win_rect["y"],
+                win_rect["width"], win_rect["height"],
+            )
+            ctx.set_source_rgba(*win_color)
+            # Clamp to drawing area bounds for safety.
+            ctx.rectangle(
+                max(wx, 0), max(wy, 0),
+                min(ww, _MINIMAP_WIDTH), min(wh, _MINIMAP_HEIGHT),
+            )
+            ctx.fill()
+
+    da.set_draw_func(_draw)
+    return da
