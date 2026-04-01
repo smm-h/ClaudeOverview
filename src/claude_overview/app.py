@@ -17,6 +17,7 @@ def _print_help() -> None:
         "  claude-overview tui          Interactive TUI\n"
         "  claude-overview launch       Launch a new session (non-interactive)\n"
         "  claude-overview check        Health diagnostics\n"
+        "  claude-overview profile      Manage profiles\n"
         "  claude-overview help         Show this help\n"
         "\n"
         "See the README for keybindings and features."
@@ -52,6 +53,12 @@ def main() -> None:
             from claude_overview.check import run_check
 
             run_check()
+            return
+
+        if cmd == "profile":
+            from claude_overview.profile import run_profile
+
+            run_profile(sys.argv[2:])
             return
 
         if cmd in ("help", "--help", "-h"):
