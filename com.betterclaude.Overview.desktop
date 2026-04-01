@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Claude Overview
+Comment=Desktop session manager for Claude Code
+Exec=claude-overview
+Icon=utilities-terminal
+Categories=Utility;Development;
+Keywords=Claude;sessions;manager;
+StartupNotify=true
+StartupWMClass=com.betterclaude.Overview
