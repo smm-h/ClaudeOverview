@@ -139,67 +139,17 @@ def build_minimap(
 
     da.set_size_request(_MINIMAP_WIDTH, _MINIMAP_HEIGHT)
 
-    # When physical monitor sizes (mm) are available, use them so that a
-    # 27" external looks bigger than a 14" laptop.  Mutter's logical x,y
-    # already reflect the user's GNOME Display Settings arrangement, so
-    # we keep those positions and just replace each monitor's pixel
-    # dimensions with mm values.  A per-monitor mm/px ratio maps window
-    # rects proportionally within their host monitor.
-    has_mm = all(m.get("width_mm") and m.get("height_mm") for m in monitors)
-    if has_mm:
-        mm_info: list[dict] = []
-        for m in monitors:
-            mm_info.append({
-                "lx": m["x"], "ly": m["y"],
-                "lw": m["width"], "lh": m["height"],
-                "pw": m["width_mm"], "ph": m["height_mm"],
-                "sx": m["width_mm"] / m["width"],
-                "sy": m["height_mm"] / m["height"],
-            })
-
-        # Use per-axis maximum mm/px ratios for positions so that
-        # adjacent monitors touch correctly.  The monitor with the
-        # highest ratio on each axis determines that axis's scale,
-        # making its mm size exact and the neighbor's position land
-        # at the right spot.
-        ref_sx = max(mi["sx"] for mi in mm_info)
-        ref_sy = max(mi["sy"] for mi in mm_info)
-
-        monitor_rects = [
-            (mi["lx"] * ref_sx, mi["ly"] * ref_sy, mi["pw"], mi["ph"])
-            for mi in mm_info
-        ]
-
-        # Map window rect proportionally within its host monitor.
-        wr = None
-        if win_rect is not None:
-            wcx = win_rect["x"] + win_rect["width"] / 2
-            wcy = win_rect["y"] + win_rect["height"] / 2
-            for i, mi in enumerate(mm_info):
-                if (mi["lx"] <= wcx < mi["lx"] + mi["lw"]
-                        and mi["ly"] <= wcy < mi["ly"] + mi["lh"]):
-                    mx, my = monitor_rects[i][0], monitor_rects[i][1]
-                    wr = (
-                        mx + (win_rect["x"] - mi["lx"]) * mi["sx"],
-                        my + (win_rect["y"] - mi["ly"]) * mi["sy"],
-                        win_rect["width"] * mi["sx"],
-                        win_rect["height"] * mi["sy"],
-                    )
-                    break
-            if wr is None:
-                wr = (
-                    win_rect["x"] * ref_sx, win_rect["y"] * ref_sy,
-                    win_rect["width"] * ref_sx, win_rect["height"] * ref_sy,
-                )
-    else:
-        # Fallback: use logical pixel dimensions directly.
-        monitor_rects = [
-            (m["x"], m["y"], m["width"], m["height"]) for m in monitors
-        ]
-        wr = (
-            win_rect["x"], win_rect["y"],
-            win_rect["width"], win_rect["height"],
-        ) if win_rect is not None else None
+    # Use logical pixel dimensions from Mutter, which already reflect
+    # the user's GNOME Display Settings arrangement.
+    # TODO: add a config option to switch between resolution-based
+    # (logical px) and physical-size-based (mm) monitor scaling.
+    monitor_rects = [
+        (m["x"], m["y"], m["width"], m["height"]) for m in monitors
+    ]
+    wr = (
+        win_rect["x"], win_rect["y"],
+        win_rect["width"], win_rect["height"],
+    ) if win_rect is not None else None
 
     # Pre-compute the bounding box of the entire layout so the draw
     # callback can scale everything to fit.
