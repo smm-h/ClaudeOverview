@@ -83,12 +83,15 @@ def _detect_git_repo(cwd: Path) -> str | None:
 # ---------------------------------------------------------------------------
 
 
+_CWD_DEFAULT = object()  # sentinel to detect whether --cwd was explicitly given
+
+
 def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="claude-overview launch",
         description="Launch a new Claude Code session in a terminal window.",
     )
-    p.add_argument("--cwd", default=Path(os.getcwd()), type=Path, help="Working directory for Claude")
+    p.add_argument("--cwd", default=_CWD_DEFAULT, type=Path, help="Working directory for Claude")
     p.add_argument("--branch", default=None, help="Git branch (auto-detected if omitted)")
     p.add_argument("--repo", default=None, help="Repo name (auto-detected if omitted)")
     p.add_argument("--name", default=None, help="Display name for the session")
@@ -114,6 +117,16 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Extra environment variables (repeatable)",
     )
     p.add_argument("--session-id", default=None, help="Specific UUID (generated if omitted)")
+    p.add_argument(
+        "--pre-launch-cmd",
+        default=None,
+        metavar="CMD",
+        help=(
+            "Shell command to run before launching. Stdout key=value lines "
+            "can set defaults: worktree (->cwd), context (->system-prompt-file), "
+            "linear (->linear issue ID)"
+        ),
+    )
     return p
 
 
@@ -172,19 +185,24 @@ def launch_session(
         env = dict(os.environ)
         env.update(extra_env)
 
-    # Apply profile: set CLAUDE_CONFIG_DIR and GH_TOKEN
+    # Generate a unique process ID for this launch and inject it as an env var.
+    # This is distinct from the session ID -- it identifies a single Claude
+    # process invocation (a session can be resumed, but each run gets its own).
+    process_id = str(uuid.uuid4())
+    if env is None:
+        env = dict(os.environ)
+    env["CLAUDE_PROCESS_ID"] = process_id
+
+    # Apply profile: set CLAUDE_CONFIG_DIR and GH_TOKEN.
+    # env is guaranteed non-None here (initialized for CLAUDE_PROCESS_ID above).
     profile_config_dir: str | None = None
     if resolved_profile:
         profile_config_dir = resolved_profile.claude_config_dir
         default_config_dir = str(Path.home() / ".claude")
         if profile_config_dir and profile_config_dir != default_config_dir:
-            if env is None:
-                env = dict(os.environ)
             env["CLAUDE_CONFIG_DIR"] = profile_config_dir
         token = resolve_gh_token(resolved_profile)
         if token:
-            if env is None:
-                env = dict(os.environ)
             env["GH_TOKEN"] = token
 
     # Read default flags from config, apply --no-mcp filter
@@ -236,6 +254,7 @@ def launch_session(
             name=display_name,
             system_prompt_file=str(system_prompt_file) if system_prompt_file else None,
         ),
+        tags={"process_id": process_id},
     )
     write_state(state)
 
@@ -270,11 +289,11 @@ def run_launch(args: list[str]) -> None:
     parser = _build_parser()
     opts = parser.parse_args(args)
 
-    # Validate cwd early so we can give a nice error message
-    cwd = opts.cwd.resolve()
-    if not cwd.is_dir():
-        print(f"Error: --cwd path does not exist or is not a directory: {cwd}", file=sys.stderr)
-        sys.exit(1)
+    # Track whether --cwd was explicitly provided so --pre-launch-cmd can
+    # fill it in only when the caller didn't set it.
+    cwd_was_explicit = opts.cwd is not _CWD_DEFAULT
+    if not cwd_was_explicit:
+        opts.cwd = Path(os.getcwd())
 
     # Validate --env pairs before handing off
     extra_env: dict[str, str] | None = None
@@ -286,6 +305,40 @@ def run_launch(args: list[str]) -> None:
                 sys.exit(1)
             key, value = pair.split("=", 1)
             extra_env[key] = value
+
+    # Run pre-launch command if provided. Parse stdout for key=value defaults
+    # that fill in any CLI flags the caller didn't set explicitly.
+    if opts.pre_launch_cmd:
+        pre = subprocess.run(
+            opts.pre_launch_cmd, shell=True, capture_output=True, text=True,
+        )
+        if pre.returncode != 0:
+            if pre.stderr.strip():
+                print(pre.stderr.strip(), file=sys.stderr)
+            print(
+                f"Error: --pre-launch-cmd exited with code {pre.returncode}",
+                file=sys.stderr,
+            )
+            sys.exit(pre.returncode)
+
+        # Parse key=value lines from stdout to fill in unset parameters
+        for line in pre.stdout.splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if key == "worktree" and not cwd_was_explicit:
+                opts.cwd = Path(value)
+            elif key == "context" and opts.system_prompt_file is None and value:
+                opts.system_prompt_file = Path(value)
+            elif key == "linear" and opts.linear_issue_id is None and value:
+                opts.linear_issue_id = value
+
+    # Validate cwd (may have been set by --pre-launch-cmd) before proceeding
+    cwd = opts.cwd.resolve()
+    if not cwd.is_dir():
+        print(f"Error: --cwd path does not exist or is not a directory: {cwd}", file=sys.stderr)
+        sys.exit(1)
 
     # Warn about missing system prompt file (launch_session silently skips it)
     if opts.system_prompt_file and not opts.system_prompt_file.resolve().is_file():
