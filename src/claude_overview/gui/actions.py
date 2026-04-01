@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 import time
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -240,6 +241,14 @@ def resume_sessions(session_ids: set[str], on_done: Callable[[str], None]) -> No
                 token = resolve_gh_token(profile)
                 if token:
                     env["GH_TOKEN"] = token
+
+        # Generate a fresh process ID for this resumed invocation.
+        # Each process run gets its own ID (distinct from the session ID).
+        process_id = str(uuid.uuid4())
+        if env is None:
+            env = dict(os.environ)
+        env["CLAUDE_PROCESS_ID"] = process_id
+        state.tags["process_id"] = process_id
 
         # Launch terminal.
         name = state.claude.name or sid[:8]

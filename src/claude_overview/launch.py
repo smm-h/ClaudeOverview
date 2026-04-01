@@ -309,9 +309,17 @@ def run_launch(args: list[str]) -> None:
     # Run pre-launch command if provided. Parse stdout for key=value defaults
     # that fill in any CLI flags the caller didn't set explicitly.
     if opts.pre_launch_cmd:
-        pre = subprocess.run(
-            opts.pre_launch_cmd, shell=True, capture_output=True, text=True,
-        )
+        try:
+            pre = subprocess.run(
+                opts.pre_launch_cmd, shell=True, capture_output=True, text=True,
+                timeout=30,
+            )
+        except subprocess.TimeoutExpired:
+            print(
+                "Error: --pre-launch-cmd timed out after 30 seconds",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if pre.returncode != 0:
             if pre.stderr.strip():
                 print(pre.stderr.strip(), file=sys.stderr)
