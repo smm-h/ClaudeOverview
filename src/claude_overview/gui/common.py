@@ -157,13 +157,16 @@ def build_minimap(
                 "sy": m["height_mm"] / m["height"],
             })
 
-        # Use the highest mm/px ratio as the global position scale so
-        # the physically bigger monitor keeps its mm size and positions
-        # stay proportional to the Mutter arrangement.
-        ref_scale = max(mi["sx"] for mi in mm_info)
+        # Use per-axis maximum mm/px ratios for positions so that
+        # adjacent monitors touch correctly.  The monitor with the
+        # highest ratio on each axis determines that axis's scale,
+        # making its mm size exact and the neighbor's position land
+        # at the right spot.
+        ref_sx = max(mi["sx"] for mi in mm_info)
+        ref_sy = max(mi["sy"] for mi in mm_info)
 
         monitor_rects = [
-            (mi["lx"] * ref_scale, mi["ly"] * ref_scale, mi["pw"], mi["ph"])
+            (mi["lx"] * ref_sx, mi["ly"] * ref_sy, mi["pw"], mi["ph"])
             for mi in mm_info
         ]
 
@@ -185,8 +188,8 @@ def build_minimap(
                     break
             if wr is None:
                 wr = (
-                    win_rect["x"] * ref_scale, win_rect["y"] * ref_scale,
-                    win_rect["width"] * ref_scale, win_rect["height"] * ref_scale,
+                    win_rect["x"] * ref_sx, win_rect["y"] * ref_sy,
+                    win_rect["width"] * ref_sx, win_rect["height"] * ref_sy,
                 )
     else:
         # Fallback: use logical pixel dimensions directly.
