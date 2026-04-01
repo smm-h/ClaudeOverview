@@ -134,7 +134,7 @@ class OverviewWindow(Adw.ApplicationWindow):
 
         # Session list box
         self._session_list = Gtk.ListBox()
-        self._session_list.add_css_class("navigation-sidebar")
+
         self._session_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
 
         sidebar_scroll = Gtk.ScrolledWindow(
@@ -185,7 +185,7 @@ class OverviewWindow(Adw.ApplicationWindow):
             sidebar=sidebar_page,
             content=content_page,
             min_sidebar_width=280,
-            max_sidebar_width=400,
+            max_sidebar_width=480,
             sidebar_width_fraction=0.33,
         )
 
@@ -1348,8 +1348,8 @@ class OverviewWindow(Adw.ApplicationWindow):
     def _get_window_rect_for_session(self, row_dict: dict) -> dict | None:
         """Return a logical-pixel window rect for a session, or None.
 
-        For RUNNING sessions: find the terminal window by walking up the
-        process tree from the session PID to a window PID.
+        For RUNNING sessions: find the terminal window by wm_class matching
+        first (unique per session), then fall back to PID-based tree walking.
         For PAUSED sessions: use the saved pause_resume geometry.
         For all others: return None (no window highlight).
         """
@@ -1377,20 +1377,56 @@ class OverviewWindow(Adw.ApplicationWindow):
         if not pid or not self._window_list:
             return None
 
-        # Build a PID -> window mapping for quick lookup.
-        window_by_pid: dict[int, dict] = {}
-        for w in self._window_list:
-            wpid = w.get("pid")
-            if wpid:
-                window_by_pid[wpid] = w
+        win = None
 
-        # Direct match: session PID owns a window.
-        win = window_by_pid.get(pid)
+        # Strategy 1: match by wm_class (unique per ClaudeOverview-launched session).
+        # Ptyxis sets wm_class to "org.betterclaude.Session.s{first 8 hex chars, no hyphens}".
+        short_id = row_dict["id"].replace("-", "")[:8]
+        expected_wm_class = f"org.betterclaude.Session.s{short_id}"
+        for w in self._window_list:
+            if w.get("wm_class") == expected_wm_class:
+                win = w
+                break
+
+        # Strategy 2: fall back to PID-based lookup (for sessions not launched
+        # by ClaudeOverview, or when wm_class doesn't match).
         if win is None:
-            # Walk up the process tree to find the terminal ancestor.
-            ancestor_pid = find_terminal_ancestor(pid, set(window_by_pid.keys()))
-            if ancestor_pid is not None:
-                win = window_by_pid.get(ancestor_pid)
+            # Build PID -> list[window] mapping (one PID can own multiple windows,
+            # e.g. Ptyxis with multiple terminal windows).
+            window_by_pid: dict[int, list[dict]] = {}
+            for w in self._window_list:
+                wpid = w.get("pid")
+                if wpid:
+                    window_by_pid.setdefault(wpid, []).append(w)
+
+            # Direct match: session PID owns a window.
+            wins = window_by_pid.get(pid)
+            if wins is None:
+                # Walk up the process tree to find the terminal ancestor.
+                ancestor_pid = find_terminal_ancestor(pid, set(window_by_pid.keys()))
+                if ancestor_pid is not None:
+                    wins = window_by_pid.get(ancestor_pid)
+
+            if wins is not None:
+                if len(wins) == 1:
+                    win = wins[0]
+                else:
+                    # Multiple windows for the same terminal PID -- try to
+                    # disambiguate by checking window title against the
+                    # session's cwd basename or name.
+                    cwd_basename = os.path.basename(row_dict.get("directory", ""))
+                    session_name = row_dict.get("name", "")
+                    for w in wins:
+                        title = w.get("title", "")
+                        if cwd_basename and cwd_basename in title:
+                            win = w
+                            break
+                        if session_name and session_name in title:
+                            win = w
+                            break
+                    # If no title match, fall back to first window.
+                    if win is None:
+                        win = wins[0]
 
         if win is None:
             return None
