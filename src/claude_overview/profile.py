@@ -7,10 +7,14 @@ to distinct Claude Code config directories.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
+import orjson
+
 from claude_overview.state.profile import (
+    SHARED_DIR,
     Profile,
     delete_profile,
     read_all_profiles,
@@ -150,9 +154,116 @@ def _cmd_default(name: str) -> None:
     print(f"Default profile set to '{name}'.")
 
 
+def _sync_symlink(source: Path, target: Path, label: str) -> str:
+    """Ensure *target* is a symlink pointing to *source*.
+
+    Returns a human-readable action message prefixed with *label*.
+    """
+    if target.is_symlink():
+        existing = Path(os.readlink(target))
+        if existing == source:
+            return f"{label}: already linked"
+        # Symlink points elsewhere -- relink
+        target.unlink()
+        os.symlink(source, target)
+        return f"{label}: relinked (was {existing})"
+
+    if target.is_dir() or target.is_file():
+        # Real file/directory -- don't destroy user data
+        return f"{label}: WARNING -- real {'directory' if target.is_dir() else 'file'} exists, skipping"
+
+    os.symlink(source, target)
+    return f"{label}: linked"
+
+
+def _sync_settings_hooks(config_dir: Path) -> list[str]:
+    """Update hook command paths in settings.json to point to SHARED_DIR/scripts/.
+
+    Only rewrites the file when at least one path was changed. Returns a list
+    of action messages describing each updated hook.
+    """
+    settings_path = config_dir / "settings.json"
+    if not settings_path.is_file():
+        return []
+
+    try:
+        data = orjson.loads(settings_path.read_bytes())
+    except Exception:
+        return [f"settings.json: WARNING -- failed to parse, skipping"]
+
+    old_prefix = str(Path.home() / ".claude-common" / "scripts") + "/"
+    new_prefix = str(SHARED_DIR / "scripts") + "/"
+
+    if old_prefix == new_prefix:
+        return []
+
+    actions: list[str] = []
+    changed = False
+
+    # Hook entries live under top-level keys like "hooks" -> {event -> [{command, ...}]}
+    hooks = data.get("hooks")
+    if not isinstance(hooks, dict):
+        return []
+
+    for event_name, hook_list in hooks.items():
+        if not isinstance(hook_list, list):
+            continue
+        for hook in hook_list:
+            if not isinstance(hook, dict):
+                continue
+            cmd = hook.get("command")
+            if isinstance(cmd, str) and old_prefix in cmd:
+                hook["command"] = cmd.replace(old_prefix, new_prefix)
+                actions.append(f"settings.json: updated hook path in {event_name}")
+                changed = True
+
+    if changed:
+        settings_path.write_bytes(
+            orjson.dumps(data, option=orjson.OPT_INDENT_2)
+        )
+
+    return actions
+
+
+def _sync_profile(profile: Profile) -> list[str]:
+    """Sync shared resources into a single profile's config dir.
+
+    Returns a list of human-readable action messages.
+    """
+    actions: list[str] = []
+    config_dir = Path(profile.claude_config_dir)
+
+    # 1. Symlink skills/ directory
+    shared_skills = SHARED_DIR / "skills"
+    if shared_skills.is_dir() and any(shared_skills.iterdir()):
+        actions.append(_sync_symlink(shared_skills, config_dir / "skills", "skills"))
+
+    # 2. Symlink keybindings.json
+    shared_kb = SHARED_DIR / "keybindings.json"
+    if shared_kb.is_file():
+        actions.append(_sync_symlink(shared_kb, config_dir / "keybindings.json", "keybindings.json"))
+
+    # 3. Update hook script paths in settings.json
+    actions.extend(_sync_settings_hooks(config_dir))
+
+    return actions
+
+
 def _cmd_sync() -> None:
-    """Sync shared resources to all profiles (placeholder)."""
-    print("Syncing shared resources...")
+    """Sync shared resources to all registered profiles."""
+    profiles = read_all_profiles()
+    if not profiles:
+        print("Error: no profiles registered. Use 'claude-overview profile add' first.", file=sys.stderr)
+        sys.exit(1)
+
+    for profile in sorted(profiles, key=lambda p: p.name):
+        print(f"[{profile.name}]  ({profile.claude_config_dir})")
+        actions = _sync_profile(profile)
+        if actions:
+            for action in actions:
+                print(f"  {action}")
+        else:
+            print("  (nothing to sync)")
 
 
 # ---------------------------------------------------------------------------
