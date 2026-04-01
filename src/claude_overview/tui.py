@@ -19,9 +19,9 @@ from textual.binding import Binding
 from textual.widgets import Footer, Header, Input, Static
 from textual import work
 
+from claude_overview.process.tree import find_claude_processes
 from claude_overview.state.discovery import (
     discover_managed_sessions,
-    discover_sessions,
     discover_unmanaged_sessions,
     _sort_rows,
 )
@@ -103,7 +103,7 @@ class OverviewApp(App):
                 if result:
                     self.action_refresh_table()
                     self._run_startup_checks()
-                    self.set_interval(30, self._periodic_orphan_scan)
+                    self.set_interval(2, self._on_scan_timer)
                 else:
                     self.exit()
 
@@ -111,7 +111,7 @@ class OverviewApp(App):
         else:
             self.action_refresh_table()
             self._run_startup_checks()
-            self.set_interval(30, self._periodic_orphan_scan)
+            self.set_interval(2, self._on_scan_timer)
 
     @work(thread=True)
     def _run_startup_checks(self) -> None:
@@ -181,47 +181,42 @@ class OverviewApp(App):
     # ------------------------------------------------------------------
 
     def action_refresh_table(self) -> None:
-        """Refresh with managed sessions only (fast path). Orphans come via timer."""
-        self._do_refresh_managed()
+        """Trigger a unified process-first scan."""
+        self._do_unified_scan()
+
+    def _on_scan_timer(self) -> None:
+        """Single timer: process scan -> status update -> orphan detection."""
+        self._do_unified_scan()
 
     @work(thread=True, exclusive=True, group="refresh")
-    def _do_refresh_managed(self) -> None:
-        """Worker: discover managed sessions and update the table."""
-        managed_rows, sids, pids = discover_managed_sessions()
+    def _do_unified_scan(self) -> None:
+        """Worker: scan processes, discover managed + unmanaged, update table."""
+        # 1. Cheap /proc scan for all running Claude processes.
+        running_claude = find_claude_processes()
+        running_pids = {pid for pid, _cwd in running_claude}
+
+        # 2. Managed sessions with pre-scanned PIDs (avoids redundant /proc walk).
+        managed_rows, sids, pids = discover_managed_sessions(running_pids)
         self._managed_session_ids = sids
         self._managed_pids = pids
+
+        # 3. Check for unrecognized PIDs -- if any, discover unmanaged sessions.
+        unrecognized = running_pids - pids
+        if unrecognized:
+            unmanaged = discover_unmanaged_sessions(
+                sids, pids, running_pids, running_claude,
+            )
+            if unmanaged:
+                combined = managed_rows + unmanaged
+                _sort_rows(combined)
+                self.call_from_thread(self._update_table_with_rows, combined)
+                return
+
         self.call_from_thread(self._update_table_with_rows, managed_rows)
 
-    def _periodic_orphan_scan(self) -> None:
-        """Timer callback: kick off a background orphan scan."""
-        self._do_orphan_scan()
-
-    @work(thread=True, exclusive=True, group="orphan_scan")
-    def _do_orphan_scan(self) -> None:
-        """Worker: discover unmanaged sessions and merge into the table."""
-        unmanaged = discover_unmanaged_sessions(
-            self._managed_session_ids, self._managed_pids,
-        )
-        if unmanaged:
-            self.call_from_thread(self._merge_unmanaged_rows, unmanaged)
-
-    def _merge_unmanaged_rows(self, unmanaged: list[dict]) -> None:
-        """Merge unmanaged rows into _all_rows, replacing any previous unmanaged entries."""
-        # Remove old unmanaged rows, add new ones, re-sort.
-        managed = [r for r in self._all_rows if r["status"] != EffectiveStatus.UNMANAGED]
-        combined = managed + unmanaged
-        _sort_rows(combined)
-        self._update_table_with_rows(combined)
-
     def action_full_discovery(self) -> None:
-        """Full discovery: managed + unmanaged in one shot (Ctrl+D)."""
-        self._do_full_discovery()
-
-    @work(thread=True, exclusive=True, group="refresh")
-    def _do_full_discovery(self) -> None:
-        """Worker: run combined discovery (managed + unmanaged)."""
-        rows = discover_sessions()
-        self.call_from_thread(self._update_table_with_rows, rows)
+        """Full discovery (Ctrl+D) -- same as unified scan."""
+        self._do_unified_scan()
 
     def _update_table_with_rows(self, rows: list[dict]) -> None:
         """Apply ended filter, update _all_rows, refresh table and status bar.
