@@ -1309,17 +1309,17 @@ class OverviewWindow(Adw.ApplicationWindow):
                 subtitle = f"{display_dir} @ {branch}" if display_dir else f"@ {branch}"
             action_row.set_subtitle(subtitle)
 
-            # -- Suffix: minimap (added before the age label so it appears left of it)
-            win_rect = self._get_window_rect_for_session(row_dict)
-            minimap = build_minimap(self._monitors, win_rect, row_dict["status"])
-            action_row.add_suffix(minimap)
-
             # -- Suffix: relative age label, styled dim
             age_text = relative_age(row_dict.get("created_at", ""))
             if age_text:
                 age_label = Gtk.Label(label=age_text)
                 age_label.add_css_class("dim-label")
                 action_row.add_suffix(age_label)
+
+            # -- Suffix: minimap (added after age label so it appears rightmost)
+            win_rect = self._get_window_rect_for_session(row_dict)
+            minimap = build_minimap(self._monitors, win_rect, row_dict["status"])
+            action_row.add_suffix(minimap)
 
             self._session_list.append(action_row)
 
