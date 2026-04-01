@@ -10,6 +10,8 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
+from claude_overview.state.profile import get_default_profile, read_all_profiles
+
 import gi
 
 gi.require_version("Gtk", "4.0")
@@ -49,11 +51,11 @@ def _profile_display_name(full_path: str) -> str:
     return Path(full_path).name.lstrip(".")
 
 
-def _scan_profiles() -> list[str]:
-    """Return a list of validated Claude profile directory paths.
+def _scan_profiles_from_filesystem() -> list[str]:
+    """Fallback: scan ~/.claude and ~/.claude-* directories on the filesystem.
 
-    Scans for ``~/.claude`` and ``~/.claude-*`` directories, keeping only
-    those that contain recognised Claude config markers.
+    Used when no profiles are registered in the profile store, so existing
+    users who haven't set up profiles yet still get a working dropdown.
     """
     home = Path.home()
     profiles: list[str] = []
@@ -64,6 +66,18 @@ def _scan_profiles() -> list[str]:
         if d.is_dir() and _is_valid_claude_profile(d):
             profiles.append(str(d))
     return profiles
+
+
+def _scan_profiles() -> list[str]:
+    """Return a list of validated Claude profile directory paths.
+
+    Prefers profiles registered in the profile store. Falls back to
+    filesystem scanning if the store is empty (backward compatibility).
+    """
+    store_profiles = read_all_profiles()
+    if store_profiles:
+        return [p.claude_config_dir for p in store_profiles]
+    return _scan_profiles_from_filesystem()
 
 
 # ---------------------------------------------------------------------------
@@ -130,14 +144,15 @@ def show_new_session_dialog(
 
     profile_row = Adw.ComboRow(title="Profile")
     profile_row.set_model(profile_model)
-    # Default selection: index 0 = "(default)" when ~/.claude is the only
-    # profile; otherwise still 0 which is the "(default)" sentinel.
-    # If ~/.claude exists it's profile_paths[0], map it to model index 1.
-    default_profile = str(Path.home() / ".claude")
-    if default_profile in profile_paths:
-        # Select the actual ~/.claude entry (index 1 in model since index 0
-        # is the "(default)" sentinel).
-        profile_row.set_selected(1)
+    # Auto-select the default profile from the profile store if it exists
+    # in the scanned list; otherwise stay on the "(default)" sentinel at
+    # index 0.
+    default_prof = get_default_profile()
+    if default_prof and default_prof.claude_config_dir in profile_paths:
+        idx = profile_paths.index(default_prof.claude_config_dir)
+        # Model index is offset by 1 because index 0 is the "(default)"
+        # sentinel.
+        profile_row.set_selected(idx + 1)
     group.add(profile_row)
 
     # CLI flags entry row.
