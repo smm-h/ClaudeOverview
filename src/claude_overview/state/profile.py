@@ -211,6 +211,18 @@ def delete_profile(name: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
+def find_profile_by_config_dir(config_dir: str) -> Profile | None:
+    """Find a profile whose claude_config_dir matches *config_dir*.
+
+    Iterates all registered profiles and returns the first match,
+    or None if no profile uses that directory.
+    """
+    for p in read_all_profiles():
+        if p.claude_config_dir == config_dir:
+            return p
+    return None
+
+
 def get_default_profile() -> Profile | None:
     """Read config, then load the default profile by name. Returns None if not configured."""
     config = read_config()
