@@ -19,10 +19,10 @@ from claude_overview.state.schema import EffectiveStatus  # noqa: E402
 
 # Map EffectiveStatus to (icon_name, css_class).
 _STATUS_STYLE: dict[EffectiveStatus, tuple[str, str]] = {
-    EffectiveStatus.RUNNING: ("circle-filled-symbolic", "success"),
-    EffectiveStatus.PAUSED: ("circle-filled-symbolic", "accent"),
-    EffectiveStatus.STALE: ("circle-filled-symbolic", "warning"),
-    EffectiveStatus.ENDED: ("circle-filled-symbolic", "dim-label"),
+    EffectiveStatus.RUNNING: ("media-record-symbolic", "success"),
+    EffectiveStatus.PAUSED: ("media-record-symbolic", "accent"),
+    EffectiveStatus.STALE: ("media-record-symbolic", "warning"),
+    EffectiveStatus.ENDED: ("media-record-symbolic", "dim-label"),
     EffectiveStatus.UNMANAGED: ("radio-mixed-symbolic", "dim-label"),
 }
 
@@ -139,12 +139,60 @@ def build_minimap(
 
     da.set_size_request(_MINIMAP_WIDTH, _MINIMAP_HEIGHT)
 
-    # Pre-compute the bounding box of the entire monitor layout so the
-    # draw callback can scale everything to fit.
-    bbox_x1 = min(m["x"] for m in monitors)
-    bbox_y1 = min(m["y"] for m in monitors)
-    bbox_x2 = max(m["x"] + m["width"] for m in monitors)
-    bbox_y2 = max(m["y"] + m["height"] for m in monitors)
+    # When physical monitor sizes (mm) are available, use them so that a
+    # 27" external monitor looks bigger than a 14" laptop in the minimap.
+    # Strategy: compute an average mm-per-logical-px scale from all monitors
+    # that have physical data, then map ALL coordinates (positions, sizes,
+    # window rect) through that uniform scale.  Monitor widths/heights are
+    # overridden with their actual mm values, giving visually correct
+    # relative sizes.  Using a single avg_scale for positions keeps the
+    # layout consistent (no gaps/overlaps) even though individual monitors
+    # have different DPI.
+    has_mm = any(m.get("width_mm") for m in monitors)
+    if has_mm:
+        mm_scales = [
+            m["width_mm"] / m["width"]
+            for m in monitors
+            if m.get("width_mm") and m["width"]
+        ]
+        avg_scale_mm = sum(mm_scales) / len(mm_scales) if mm_scales else 1.0
+
+        # Build monitor rects in mm-space.
+        monitor_rects = []
+        for m in monitors:
+            mm_x = m["x"] * avg_scale_mm
+            mm_y = m["y"] * avg_scale_mm
+            mm_w = m.get("width_mm", m["width"] * avg_scale_mm)
+            mm_h = m.get("height_mm", m["height"] * avg_scale_mm)
+            monitor_rects.append((mm_x, mm_y, mm_w, mm_h))
+
+        # Window rect also maps through the same uniform scale.
+        if win_rect is not None:
+            wr = (
+                win_rect["x"] * avg_scale_mm,
+                win_rect["y"] * avg_scale_mm,
+                win_rect["width"] * avg_scale_mm,
+                win_rect["height"] * avg_scale_mm,
+            )
+        else:
+            wr = None
+    else:
+        # Fallback: use logical pixel dimensions directly.
+        monitor_rects = [
+            (m["x"], m["y"], m["width"], m["height"]) for m in monitors
+        ]
+        wr = (
+            (win_rect["x"], win_rect["y"], win_rect["width"], win_rect["height"])
+            if win_rect is not None
+            else None
+        )
+
+    # Pre-compute the bounding box of the entire layout so the draw
+    # callback can scale everything to fit.
+    bbox_x1 = min(r[0] for r in monitor_rects)
+    bbox_y1 = min(r[1] for r in monitor_rects)
+    bbox_x2 = max(r[0] + r[2] for r in monitor_rects)
+    bbox_y2 = max(r[1] + r[3] for r in monitor_rects)
     bbox_w = bbox_x2 - bbox_x1 or 1
     bbox_h = bbox_y2 - bbox_y1 or 1
 
@@ -165,7 +213,7 @@ def build_minimap(
         _width: int,
         _height: int,
     ) -> None:
-        # Helper: transform a logical rect to widget pixel coords.
+        # Helper: transform a layout rect to widget pixel coords.
         def _tx(lx: float, ly: float, lw: float, lh: float) -> tuple[float, float, float, float]:
             return (
                 off_x + (lx - bbox_x1) * scale,
@@ -181,17 +229,14 @@ def build_minimap(
         fg = style.get_color()
         ctx.set_source_rgba(fg.red, fg.green, fg.blue, 0.25)
         ctx.set_line_width(1)
-        for m in monitors:
-            mx, my, mw, mh = _tx(m["x"], m["y"], m["width"], m["height"])
+        for mr in monitor_rects:
+            mx, my, mw, mh = _tx(*mr)
             _rounded_rect(ctx, mx, my, mw, mh, _MINIMAP_CORNER_RADIUS)
             ctx.stroke()
 
         # Draw the session window rectangle (filled).
-        if win_rect is not None:
-            wx, wy, ww, wh = _tx(
-                win_rect["x"], win_rect["y"],
-                win_rect["width"], win_rect["height"],
-            )
+        if wr is not None:
+            wx, wy, ww, wh = _tx(*wr)
             ctx.set_source_rgba(*win_color)
             # Clamp to drawing area bounds for safety.
             ctx.rectangle(
