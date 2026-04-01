@@ -1,0 +1,7 @@
+{
+    "uuid": "claude-overview@smmh.dev",
+    "name": "Claude Overview",
+    "description": "Window management D-Bus interface for Claude Overview",
+    "shell-version": ["45", "46", "47", "48", "49", "50"],
+    "session-modes": ["user"]
+}
