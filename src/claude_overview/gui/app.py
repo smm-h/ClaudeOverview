@@ -108,6 +108,17 @@ class OverviewWindow(Adw.ApplicationWindow):
         self._selection_mode_btn.connect("toggled", self._on_selection_mode_toggled)
         sidebar_header.pack_end(self._selection_mode_btn)
 
+        # Phase 7: Primary menu in the sidebar header bar.
+        primary_menu = self._build_primary_menu()
+        menu_btn = Gtk.MenuButton(
+            icon_name="open-menu-symbolic",
+            tooltip_text="Main menu",
+            primary=True,
+        )
+        popover = Gtk.PopoverMenu.new_from_model(primary_menu)
+        menu_btn.set_popover(popover)
+        sidebar_header.pack_end(menu_btn)
+
         # -- Phase 1.6: Search entry (always visible in sidebar)
         self._search_entry = Gtk.SearchEntry()
         self._search_entry.set_hexpand(True)
@@ -144,16 +155,7 @@ class OverviewWindow(Adw.ApplicationWindow):
         # Content: header + detail panel (or empty status page)
         content_header = Adw.HeaderBar()
 
-        # Phase 7: Primary menu (hamburger) in the content header bar.
-        primary_menu = self._build_primary_menu()
-        menu_btn = Gtk.MenuButton(
-            icon_name="open-menu-symbolic",
-            tooltip_text="Main menu",
-            primary=True,
-        )
-        popover = Gtk.PopoverMenu.new_from_model(primary_menu)
-        menu_btn.set_popover(popover)
-        content_header.pack_end(menu_btn)
+
 
         self._empty_status = Adw.StatusPage(
             title="Select a session",
