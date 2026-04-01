@@ -23,6 +23,9 @@ const IFACE_XML = `
       <arg type="i" name="w" direction="in"/>
       <arg type="i" name="h" direction="in"/>
     </method>
+    <method name="Close">
+      <arg type="u" name="windowId" direction="in"/>
+    </method>
   </interface>
 </node>`;
 
@@ -96,6 +99,15 @@ const DbusHandler = {
         }
 
         win.move_resize_frame(false, x, y, w, h);
+    },
+
+    Close(windowId) {
+        const win = _findWindowById(windowId);
+        if (!win) {
+            console.warn(`[ClaudeOverview] Close: window ${windowId} not found`);
+            return;
+        }
+        win.delete(global.get_current_time());
     },
 };
 
