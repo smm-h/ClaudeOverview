@@ -118,3 +118,26 @@ def find_terminal_ancestor(pid: int, window_pids: set[int]) -> int | None:
         current = ppid
 
     return None
+
+
+def find_claude_processes() -> list[tuple[int, str]]:
+    """Scan /proc for all running claude processes.
+
+    Returns [(pid, cwd), ...] where cwd is the process working directory.
+    This is a cheap operation -- only reads /proc/<pid>/comm and /proc/<pid>/cwd.
+    """
+    results: list[tuple[int, str]] = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            if comm != "claude":
+                continue
+            cwd = os.readlink(f"/proc/{pid}/cwd")
+            results.append((pid, cwd))
+        except OSError:
+            # Process may have exited between listing and reading.
+            continue
+    return results
